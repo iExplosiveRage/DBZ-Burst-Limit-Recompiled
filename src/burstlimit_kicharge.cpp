@@ -88,6 +88,10 @@ REX_EXTERN(sub_821499A8);  // ground effects (player, kind 0-16, &position, 0)
 REX_EXTERN(sub_82148EF0);  // stop ground effects (player, which: -1 = all)
 
 void BurstLimitRb2NoteHostStore(uint32_t a, uint32_t n);  // burstlimit_rb2.cpp
+// burstlimit_training.cpp: the training mode's look at (and changes to) a fighter's consumed command word.
+void BurstLimitTrainingCommand(rex::memory::Memory* memory, uint32_t fighter, int32_t player, uint32_t word);
+// burstlimit_training.cpp: the local input task's command word (input + 64) for its slot (input + 76).
+void BurstLimitTrainingInput(rex::memory::Memory* memory, uint32_t input);
 
 namespace {
 
@@ -614,6 +618,7 @@ void BurstLimitKiChargeInput(PPCRegister& r31) {
     return;
   }
   BurstLimitOnlineDelayMaskInput(memory, input);
+  BurstLimitTrainingInput(memory, input);
   if (!REXCVAR_GET(ki_charge)) {
     return;
   }
@@ -653,6 +658,7 @@ void BurstLimitKiChargeCommand(PPCRegister& r1, PPCRegister& r21, PPCRegister& r
   if (player < 0 || player > 1) {
     return;
   }
+  BurstLimitTrainingCommand(memory, fighter, player, r1.u32 + 80);
   PlayerCharge& pc = g_players[player];
   if (player == 0) {
     const int32_t fx = g_fx_request.exchange(-1);

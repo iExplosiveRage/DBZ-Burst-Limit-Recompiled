@@ -61,6 +61,9 @@ input_delay = "reduced"
 # Stage transitions: the short cinematic that sends the fight to the stage's aerial version after a big
 # hit. false = the fight stays on its stage. Online the host's value is used (Player Match: the room rule).
 stage_transitions = true
+# Training+ (offline Training only): Back in a Training fight opens its panel - dummy recording /
+# playback, reversals, start forms, Reset Location, frame data. false = the game's own Training.
+training_plus = true
 online_fast_tick = true
 # LAN / Radmin VPN input buffer (both players the same): 0 = LAN, 1 = internet, 2 = high ping, 3 = original.
 online_tick_sleep = 1

@@ -55,6 +55,11 @@ void BurstLimitRankedSetup(const std::filesystem::path& user_data_root);
 std::unique_ptr<rex::ui::ImGuiDialog> BurstLimitCreateStartFormTags(
     rex::ui::ImGuiDrawer* drawer, rex::ui::ImmediateDrawer* immediate_drawer,
     const std::filesystem::path& game_data_root);
+// burstlimit_training.cpp: Training+ (offline Training options panel, recording, info panels).
+void BurstLimitTrainingSetup(const std::filesystem::path& user_data_root);
+std::unique_ptr<rex::ui::ImGuiDialog> BurstLimitCreateTrainingPanel(
+    rex::ui::ImGuiDrawer* drawer, rex::ui::ImmediateDrawer* immediate_drawer,
+    std::function<void(std::function<void()>)> defer);
 // burstlimit_mods.cpp
 void BurstLimitModsSetup(const std::filesystem::path& exe_directory,
                          const std::filesystem::path& game_data_root);
@@ -127,6 +132,8 @@ class BurstlimitApp : public rex::ReXApp {
     BurstLimitSavesSetup(ExeDirectory(), user_data_root());
     // The online identity (Ranked Match) lives in the user data folder.
     BurstLimitRankedSetup(user_data_root());
+    // Training+ settings and recordings live in the user data folder.
+    BurstLimitTrainingSetup(user_data_root());
     // Lobby mode: start connecting to the online lobby in the background.
     BurstLimitOnlineConnectEarly();
   }
@@ -156,6 +163,10 @@ class BurstlimitApp : public rex::ReXApp {
         }
       });
     });
+    training_panel_ = BurstLimitCreateTrainingPanel(
+        drawer, immediate_drawer(), [this](std::function<void()> function) {
+          app_context().CallInUIThreadDeferred(std::move(function));
+        });
     achievements_window_ = BurstLimitCreateAchievementsWindow(
         drawer, immediate_drawer(), [this](std::function<void()> function) {
           app_context().CallInUIThreadDeferred(std::move(function));
@@ -263,6 +274,7 @@ class BurstlimitApp : public rex::ReXApp {
     online_rules_.reset();
     ranked_overlay_.reset();
     mods_panel_.reset();
+    training_panel_.reset();
     achievements_window_.reset();
     installer_.reset();
     start_screen_.reset();
@@ -891,6 +903,7 @@ class BurstlimitApp : public rex::ReXApp {
   std::unique_ptr<rex::ui::ImGuiDialog> online_rules_;
   std::unique_ptr<rex::ui::ImGuiDialog> ranked_overlay_;
   std::unique_ptr<rex::ui::ImGuiDialog> mods_panel_;
+  std::unique_ptr<rex::ui::ImGuiDialog> training_panel_;
   std::unique_ptr<rex::ui::ImGuiDialog> achievements_window_;
   std::unique_ptr<rex::ui::ImGuiDialog> installer_;
   std::unique_ptr<rex::ui::ImGuiDialog> start_screen_;

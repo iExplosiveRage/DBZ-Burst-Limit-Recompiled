@@ -921,3 +921,12 @@ address = 0x820F3CE8
 name = "BurstLimitTexGuardS7"
 registers = ["r3"]
 jump_address_on_true = 0x820F3DE0
+
+# Training mode (src/burstlimit_training.cpp): sub_82184828 (a fighter's command
+# dispatch, r31 = fighter), bne after "player type == 3 (CPU / dummy)": the
+# training mode's recording / playback drives the dummy through the human
+# command step (sub_82172A30) instead.
+[[entrypoint.midasm_hook]]
+address = 0x82184930
+name = "BurstLimitTrainingDummyDispatch"
+registers = ["cr6", "r31"]

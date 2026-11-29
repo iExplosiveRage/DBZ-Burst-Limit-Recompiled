@@ -49,6 +49,7 @@ set(BURSTLIMIT_SOURCES
     src/burstlimit_stages.cpp
     src/burstlimit_stagechange.cpp
     src/burstlimit_texreg.cpp
+    src/burstlimit_training.cpp
     src/burstlimit_widescreen.cpp
 )
 

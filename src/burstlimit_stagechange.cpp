@@ -129,7 +129,13 @@ std::atomic<int> g_gate_lines{0};
 // Stage transitions on in this fight? Offline: stage_transitions. Online: the Player Match room rule when the
 // rooms' rules were agreed, else stage_transitions - a host-synced setting in the lobby (the guest has the
 // host's value), so both PCs answer the same; Radmin / LAN without the lobby: on (the game's default).
+namespace {
+std::atomic<bool> g_training_transition{false};  // Training+ asked for a transition (offline only)
+std::atomic<int32_t> g_training_target{-1};       // ... to this stage (-1: the game's pairing)
+}
+
 bool BurstLimitStageTransitionsOn() {
+  if (g_training_transition.load(std::memory_order_relaxed) && !rex::net::IsGameSessionOpen()) return true;
   if (rex::net::IsGameSessionOpen()) {
     int on = 1;
     if (BurstLimitOnlineRulesStageTransitions(&on)) return on != 0;
@@ -166,6 +172,13 @@ extern "C" REX_FUNC(sub_8214B2F8) {
   if (!m || stage < 0 || stage > 26) return;
   const uint32_t request = R32(m, kRequestPointer);
   const int32_t got = ctx.r3.s32;
+  if (g_training_transition.load() && g_training_target.load() >= 0 && !rex::net::IsGameSessionOpen()) {
+    // Training+ Reset Location Ground: back to the fight's own ground stage (the story chain would give the
+    // next ground stage after the aerial one: Namek's sky 25 -> Plains... 0).
+    ctx.r3.s64 = g_training_target.load();
+    REXLOG_INFO("[Stage] Training+: the stage paired with {} is {} (game: {})", stage, ctx.r3.s32, got);
+    return;
+  }
   if (!BurstLimitStageTransitionsOn()) {  // off: no stage to go to - the load is skipped, the switch keeps the stage
     const int n = ++g_gate_lines;
     if (n <= 20 || (n & (n - 1)) == 0)
@@ -293,4 +306,55 @@ extern "C" REX_FUNC(sub_82187610) {
     if (rex::memory::Memory* m = Mem()) ForceTransition(m, ctx.r3.u32);
   }
   __imp__sub_82187610(ctx, base);
+}
+
+// ---- Training+ (burstlimit_training.cpp): Reset Location Ground / Sky ---------------------------------------
+// The stage on screen (the current scene's), and its ground / air partner (-1 none).
+int32_t BurstLimitStageCurrent() {
+  rex::memory::Memory* m = Mem();
+  if (!m) return -1;
+  const uint32_t scene = R32(m, kFxManager + 96);
+  if (scene > 1) return -1;
+  return int32_t(R32(m, kFxManager + 100 + 4 * scene));
+}
+int32_t BurstLimitStagePartner(int32_t stage) {
+  rex::memory::Memory* m = Mem();
+  return (m && stage >= 0 && stage <= 26) ? ChainPair(m, stage) : -1;
+}
+// While set (offline Training only), stage transitions count as on: an explicit Ground / Sky reset works with
+// stage_transitions off too.
+void BurstLimitStageTrainingTransition(bool on, int32_t target) {
+  g_training_target.store(on ? target : -1);
+  g_training_transition.store(on, std::memory_order_relaxed);
+}
+// Posts the stage's own transition (as player 2 blown into a transition wall - the cinematic, then the switch to
+// the paired stage; from the aerial stage the same script brings the fight back down). Game thread, unpaused. A
+// text when it can't be started now.
+std::string BurstLimitStagePostTransition() {
+  rex::memory::Memory* m = Mem();
+  if (!m) return "no memory";
+  const uint32_t player = R32(m, 0x84239C10u + 4);
+  const uint32_t fighter = player ? R32(m, player + 44) : 0;
+  if (!fighter) return "no fighter";
+  const uint32_t battle = rex::ppc::GuestToHostFunction<uint32_t>(sub_821766A0);
+  if (!battle) return "no battle";
+  if (R16(m, battle + 574)) return "a cinematic is running";
+  const uint32_t global = R32(m, 0x825205E8u);
+  if (global && (R32(m, global + 3296) & 1)) return "the global no-transition flag is set";
+  if (rex::ppc::GuestToHostFunction<int32_t>(sub_82173A98) != -1) return "an event is running";
+  const uint32_t opponent = rex::ppc::GuestToHostFunction<uint32_t>(sub_821897F8, fighter);
+  if (!opponent) return "no opponent";
+  if (!g_force_msg) g_force_msg = m->SystemHeapAlloc(32);
+  if (!g_force_msg) return "no message buffer";
+  W32(m, fighter + 3132, R32(m, fighter + 3132) & ~4u);
+  W32(m, opponent + 3132, R32(m, opponent + 3132) & ~4u);
+  rex::ppc::GuestToHostFunction<void>(sub_82123218, g_force_msg, uint32_t(24));
+  const uint32_t script = rex::ppc::GuestToHostFunction<uint32_t>(sub_8214B758);
+  W32(m, g_force_msg + 0, script);
+  W32(m, g_force_msg + 4, uint32_t(int32_t(int16_t(R16(m, opponent)))));
+  W32(m, g_force_msg + 8, 0);
+  rex::ppc::GuestToHostFunction<void>(sub_82176710, uint32_t(0), g_force_msg);
+  rex::ppc::GuestToHostFunction<void>(sub_8218C9F8, uint32_t(4), fighter, uint32_t(0));
+  REXLOG_INFO("[Stage] Training+: transition posted from stage {} (script {:08X})", BurstLimitStageCurrent(), script);
+  return "";
 }

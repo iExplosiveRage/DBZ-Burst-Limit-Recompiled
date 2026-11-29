@@ -530,6 +530,9 @@ void UpdateFreeCamera(rex::memory::Memory* memory) {
 // Mid-asm hook in the main loop (sub_822197D0, 0x822198F8), once per game
 // tick, right before the task scheduler runs the frame's update and drawing
 // tasks (0x8221993C). Also where the freeze is applied.
+// burstlimit_training.cpp: the training mode, once per game tick (before the battle runs).
+void BurstLimitTrainingTick(rex::memory::Memory* memory);
+
 void BurstLimitCameraFrame(PPCRegister& r30) {
   (void)r30;
   auto* runtime = rex::Runtime::instance();
@@ -537,6 +540,7 @@ void BurstLimitCameraFrame(PPCRegister& r30) {
   if (!memory) {
     return;
   }
+  BurstLimitTrainingTick(memory);
   {
     // freeze_game_at_tick: game ticks of this battle since READY?.
     static uint32_t tick_battle = 0;

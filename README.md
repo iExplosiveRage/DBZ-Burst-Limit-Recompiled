@@ -193,11 +193,19 @@ normal Windows program instead of inside an emulator.
   Ranked use Rollback. See [Rollback netcode](#rollback-netcode-beta---since-080). 0.8.1: no slow motion when the
   other player transforms, a steady 60 FPS, crash fixes, a ping / delay line in the corner of online fights.
   0.8.2: stage transitions work again (no more repeating cinematic), an option / room rule to turn them off.
+  0.8.3: no netcode changes (Training+ is offline only).
 - **Smooth online fights** (`online_input_delay`): every frame's input is sent right away over a side channel
   and both PCs run it a fixed number of frames later (2-8, the host's choice), instead of the game's 3-frame
   packs - no slow motion while the ping stays under the delay. The guest takes the host's online settings, every
   datagram is sent again a few ms later (`online_redundancy`), and a desync check compares the fight's state
   every frame. Rooms are only listed between identical builds.
+- **Training+** (since 0.8.3): extra options for offline Training - record the dummy and play it back
+  (5 slots, saved), wake-up / after-block / after-hit reversals, guard settings, infinite health / Ki, start
+  forms with an instant restart, Reset Location on the ground or in the sky, and info panels with damage,
+  attack startup and **frame advantage**. Press **Back** in a Training fight. See [Training+](#training---since-083).
+
+  <img src="res/screenshots/training_practice.png" alt="Training+ panel" width="640">
+
 - **Ranked Match and online leaderboards** (since 0.5.0): the game's own Ranked Match with its Power Level and
   Grade, kept by the lobby once both PCs report the same result, and the game's Leaderboard with each player's
   battles, wins, losses and favourite character. See [Ranked Match](#ranked-match-and-leaderboards).
@@ -465,6 +473,48 @@ settings menu (F1). Any setting can also be passed on the command line, e.g. `--
 > **Stuck at 30 FPS on an NVIDIA GPU?** Don't set a **Max Frame Rate** of 60 for this game in the NVIDIA Control
 > Panel / NVIDIA App: it locks the game to 30. Use the game's own **Frame rate** setting (F1 -> DISPLAY) instead.
 
+### Training+ - since 0.8.3
+
+Extra options for **offline Training** (Main Menu > Training). Versus, Z Chronicles and online fights are not
+changed (Back does nothing extra there). Off: `training_plus = false`.
+
+**Open the panel:** press **Back** during a Training fight (it pauses and opens Training+), or **Back** in the
+Training pause menu (a "BACK  Training+ options" tag shows under it). In the panel: Up / Down move, **A** or Right
+enters a category, Left / Right change a value, **A** runs an action, **B** goes back (B on the category list
+closes the panel), **Back** closes it - you're back in the pause menu (B or Continue resumes the fight).
+Keyboard: Tab is Back.
+
+| In the fight | Does |
+|---|---|
+| **Back** | Pause + the Training+ panel |
+| **Back + X** | 1st press: you control the dummy; 2nd: start recording; 3rd: stop and save the slot |
+| **Back + Y** | Play the recording slot / stop |
+| **Back + A** | Reset position right away (the game's own reset, no pause menu; Reset Location / swapped sides apply) |
+| **Back + B** | Cancel the recording / stop the playback |
+| **Back + LB / RB** | Recording slot - / + |
+
+| Category | Options |
+|---|---|
+| Practice Settings | **Opponent Actions** (Game Setting = the game's CPU Settings / Stand / Jump / CPU (Battle) / Recording Playback in a loop), **Neutral Guard** (Game Setting / No Guard / Guard All / After First Hit / Random), **Wake Up Action**, **Action After Block**, **Action After Hit** (Off / Slot 1-5 / Random Slot: the dummy plays that recording on its first free frame - a reversal), **Player / Opponent Health** and **Ki** (Normal / Infinite) |
+| Transformation | **Player / Opponent Transformation** (any form of the two fighters), **Restart With Forms**: the fight starts again in those forms in about 6 s, without the character select (the CPU settings are kept) |
+| Recording | **Recording Slot** (1-5), **Record**, **Play**, **Playback Slot** (the recording slot / Random), **Playback Repeat** (Once / Loop), **Clear Slot**. Recordings are saved in `<user data>\training` and come back next time |
+| Restart / Position | **Reset Location** (Current / Ground / Sky: plays the stage's own transition to its ground or aerial version first when needed, even with `stage_transitions` off; a stage without one resets where it is), **Position** (Default / Swapped Sides), **Reset Position**, **Restart Fight** |
+| Display Settings | **Attack Info** (Hide / Player / Opponent / Both): total damage, combo damage (and % of the health), max combo damage, attack startup (frames), **frame advantage** (+ green, - yellow, red "Punishable" at -7 or worse on block), status, distance; **Frame Info**, **Recording Status** (the REC / PLAY line). The game's own command history and damage numbers stay in Training Settings > Display / Damage |
+| Shortcuts / Restore All Defaults | The button list; every option back to its default (recordings are kept) |
+
+Frame data is measured live at the game's 60 ticks per second: startup = the frames until the hit (or block)
+lands, advantage = when the defender can act again minus when the attacker can (for example Goku's X jab:
+7F startup, +6 on hit, +0 on block). Knockdowns show large + values (the defender is on the ground).
+
+<p align="center">
+<img src="res/screenshots/training_recording.png" alt="Training+: Recording" width="420">
+<img src="res/screenshots/training_transform.png" alt="Training+: Transformation" width="420">
+</p>
+<p align="center">
+<img src="res/screenshots/training_frames.png" alt="Training+: info panels with frame advantage" width="420">
+<img src="res/screenshots/training_sky.png" alt="Training+: Reset Location Sky" width="420">
+</p>
+
 ---
 
 ## Settings
@@ -524,6 +574,7 @@ settings menu (F1). Any setting can also be passed on the command line, e.g. `--
 | `input_delay` | `reduced` | Offline fights: `reduced` = no extra delay, `original` = the game's own 3 frames. From the next fight; online uses `online_input_delay`. |
 | `rb2_fx_scene_fix` | `true` | Since 0.8.1: fixes a bug of the original game - after Cell's ultimate or an ultimate clash the stage vanished (black background) for the rest of the fight on the normal stages. Offline and online. Since 0.8.2 it only steps in when the cinematic's scene has no stage loaded (in 0.8.1 it also blocked the real stage transitions: the transition cinematic repeated). |
 | `stage_transitions` | `true` | Since 0.8.2: the short cinematic that sends the fight to the stage's aerial version after a big hit (Namek -> the space above Namek with Frieza's ship, ...). `false` = the fight stays on its stage (the hit is a normal hit). F1 -> GAME -> Stage transitions. Online the host's value is used (Player Match: the **Stage Transitions** room rule). |
+| `training_plus` | `true` | Since 0.8.3: [Training+](#training---since-083) in offline Training (Back opens its panel; recording / playback, reversals, start forms, Reset Location, frame data). Never active in an online session. Its options and recordings are kept in `<user data>\training`. |
 | `stage_transition_fix` | `true` | Since 0.8.2: a stage transition always has a stage to go to (the stage's own aerial / ground version when the save has none unlocked) and online it never depends on the two saves, so both PCs agree. |
 | `drama_pieces` | `true` | Drama Pieces during fights; `false` = none (opening / ending scenes stay). Online: the host's value is used by both. |
 | `ki_charge` | `false` | Hold L3 to charge Ki (Shin Budokai style). Online: the host's value is used by both. |
@@ -745,7 +796,7 @@ mods/
 
 ## Known issues
 
-- **Rollback netcode is a beta (0.8.0 - 0.8.2)**: it has mostly been tested with two copies on one PC through
+- **Rollback netcode is a beta (0.8.0 - 0.8.3)**: it has mostly been tested with two copies on one PC through
   simulated ping, jitter and packet loss. At a very high ping (above ~200 ms) a transformation can still slow the
   fight down for a moment. If a match desyncs it ends with a notice; if rollback
   gives you trouble, pick **Netcode: Classic** in the Player Match Room Rules and please report it with both
