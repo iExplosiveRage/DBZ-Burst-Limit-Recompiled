@@ -5075,6 +5075,7 @@ void BurstLimitOnlineLiveFrameEnd();  // burstlimit_netinput.cpp
 // rollback engine is tracking. A frozen screen = frames going on with swaps / presents at 0; a hang = frames at 0.
 REXCVAR_DEFINE_BOOL(rb2_present_log, true, "Debug", "Rollback (rollback3): log main-loop frames / guest swaps / host presents every 2 s ([Present])");
 std::atomic<uint64_t> g_main_frames{0};
+bool BurstLimitTrainingInFight();  // burstlimit_training.cpp
 void PresentMonitor() {
   uint64_t last_frames = 0, last_swaps = 0, last_presents = 0, last_vd = 0;
   for (;;) {
@@ -5092,6 +5093,16 @@ void PresentMonitor() {
         ++dumps;
         REXLOG_WARN("[Present] frozen screen ({} windows): thread dump {}", frozen_windows, dumps);
         g_dump_request.store(true);
+      }
+    } else if (frames - last_frames > 20 && swaps == last_swaps && sync::s.stage != 2 && BurstLimitTrainingInFight()) {
+      // offline (Training+ freeze report 2026-12-08: the render loop stopped, the main loop went on): every
+      // thread's guest call chain once, to <log_file>.hang.txt and the log
+      if (++frozen_windows == 2 && dumps < 2) {
+        ++dumps;
+        REXLOG_WARN("[Present] frozen screen offline ({} windows): thread dump", frozen_windows);
+        BuildFuncTable();
+        CacheModules();
+        DumpAllThreads([](uintptr_t h) { return GuestOfHost(h); });
       }
     } else {
       frozen_windows = 0;

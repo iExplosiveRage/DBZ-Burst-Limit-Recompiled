@@ -27,6 +27,7 @@ set(BURSTLIMIT_SOURCES
     src/burstlimit_install.cpp
     src/burstlimit_kicharge.cpp
     src/burstlimit_launcher.cpp
+    src/burstlimit_texpack.cpp
     src/burstlimit_discord.cpp
     src/burstlimit_drama.cpp
     src/burstlimit_exit.cpp
@@ -113,6 +114,23 @@ target_include_directories(burstlimit PRIVATE "${REXSDK_DIR}/thirdparty/stb")
 target_include_directories(burstlimit PRIVATE "${REXSDK_DIR}/thirdparty/inja/third_party/include")
 if(WIN32)
     target_link_libraries(burstlimit PRIVATE shell32)
+endif()
+
+# Download HD Texture Pack: extracts .rar (RAR5) / .zip / .7z in the game with libarchive (BSD
+# licence) - Windows 10's own tar.exe has no RAR5 and Wine / Proton have no tar.exe. Point
+# BURSTLIMIT_LIBARCHIVE_ROOT at a static libarchive, e.g. vcpkg's
+# "libarchive[core,lzma]:x64-windows-static-md" (C:/vcpkg/installed/x64-windows-static-md).
+# Without it the system tar.exe is used.
+set(BURSTLIMIT_LIBARCHIVE_ROOT "" CACHE PATH "Static libarchive prefix (include/, lib/archive.lib, zlib.lib, lzma.lib)")
+if(WIN32 AND BURSTLIMIT_LIBARCHIVE_ROOT)
+    target_include_directories(burstlimit PRIVATE "${BURSTLIMIT_LIBARCHIVE_ROOT}/include")
+    target_compile_definitions(burstlimit PRIVATE BURSTLIMIT_HAVE_LIBARCHIVE LIBARCHIVE_STATIC)
+    target_link_libraries(burstlimit PRIVATE
+        "${BURSTLIMIT_LIBARCHIVE_ROOT}/lib/archive.lib"
+        "${BURSTLIMIT_LIBARCHIVE_ROOT}/lib/zlib.lib"
+        "${BURSTLIMIT_LIBARCHIVE_ROOT}/lib/lzma.lib"
+        bcrypt advapi32 crypt32)
+    message(STATUS "HD texture pack extraction: libarchive (${BURSTLIMIT_LIBARCHIVE_ROOT})")
 endif()
 target_include_directories(burstlimit PRIVATE "${CMAKE_BINARY_DIR}/rexglue-sdk/include")
 

@@ -46,6 +46,7 @@
 #include <rex/ui/ui_watchdog.h>
 
 #include "burstlimit_menuart.h"
+#include "burstlimit_texpack.h"
 
 #pragma comment(lib, "winhttp.lib")
 #pragma comment(lib, "xinput.lib")
@@ -445,6 +446,8 @@ class StartScreen final : public rex::ui::ImGuiDialog {
     } else {
       worker_ = std::thread([shared = shared_, url = url_] { Poll(shared, url); });
     }
+    // The texture pack's fast-loading copy is made while this screen is up (one time).
+    BurstLimitTexPackPrepareInstalled();
     const std::string update_url = REXCVAR_GET(update_check_url);
     if (!update_url.empty() && ParseVersion(BURSTLIMIT_VERSION, own_version_)) {
       update_.state = UpdateInfo::State::kChecking;
@@ -552,7 +555,9 @@ class StartScreen final : public rex::ui::ImGuiDialog {
 
  private:
   enum class Page { kMain, kMods };
-  enum class Action { kPlay, kPlayNoShow, kUpdate, kMods, kSettings, kQuit, kMod, kModsFolder, kBack };
+  enum class Action {
+    kPlay, kPlayNoShow, kUpdate, kTexPack, kTexPackPage, kMods, kSettings, kQuit, kMod, kModsFolder, kBack
+  };
 
   struct Row {
     Action action;
@@ -602,12 +607,36 @@ class StartScreen final : public rex::ui::ImGuiDialog {
       default:
         break;
     }
+    // Download HD Texture Pack (texture_pack_url) / its progress / the fast copy being made.
+    const BurstLimitTexPackStatus pack = BurstLimitTexPackGetStatus();
+    using PackState = BurstLimitTexPackStatus::State;
+    if (pack.state != PackState::kOff && pack.state != PackState::kInstalled) {
+      rows.push_back({Action::kTexPack, pack.text, "", pack.state == PackState::kError ? kRed : kGreen});
+    }
+    if (pack.state == PackState::kError) {
+      rows.push_back({Action::kTexPackPage, "Open the pack link in your browser", "", kGreen});
+    }
     main_mods_row_ = int(rows.size());
     rows.push_back({Action::kMods, "Mods"});
     rows.push_back({Action::kSettings, "Settings"});
     rows.push_back({Action::kPlayNoShow, "Play - don't show this screen again"});
     rows.push_back({Action::kQuit, "Quit"});
 
+    if (pack.state == PackState::kError && !pack.error.empty()) {
+      lines.push_back({"HD Texture Pack: " + pack.error, kRed});
+    } else if (pack.state == PackState::kPreparing) {
+      lines.push_back({"Made once on this PC so the HD textures load fast. You can play meanwhile - "
+                       "loads are quicker once it's done.",
+                       kMuted});
+    } else if (pack.state == PackState::kAvailable) {
+      lines.push_back({"Downloads the HD texture pack into textures/replace and prepares it for fast "
+                       "loading.",
+                       kMuted});
+    }
+    if ((pack.state == PackState::kDone || pack.state == PackState::kPreparing) &&
+        !pack.credit.empty()) {
+      lines.push_back({"HD Texture Pack credit: " + pack.credit, kMuted});
+    }
     if (update.state == UpdateInfo::State::kError && !update.error.empty()) {
       lines.push_back({"Update: " + update.error, kRed});
     } else if (update.state == UpdateInfo::State::kAvailable) {
@@ -717,6 +746,22 @@ class StartScreen final : public rex::ui::ImGuiDialog {
         } else {
           BurstLimitPlayMenuSound(3);
         }
+        break;
+      case Action::kTexPack: {
+        const BurstLimitTexPackStatus pack = BurstLimitTexPackGetStatus();
+        if (!pack.busy && (pack.state == BurstLimitTexPackStatus::State::kAvailable ||
+                           pack.state == BurstLimitTexPackStatus::State::kError)) {
+          BurstLimitPlayMenuSound(1);
+          REXLOG_INFO("Start screen: Download HD Texture Pack");
+          BurstLimitTexPackStart([config = config_] { rex::cvar::SaveConfig(config); });
+        } else {
+          BurstLimitPlayMenuSound(3);
+        }
+        break;
+      }
+      case Action::kTexPackPage:
+        BurstLimitPlayMenuSound(1);
+        BurstLimitTexPackOpenPage();
         break;
       case Action::kMods:
         if (updating) {
@@ -992,6 +1037,31 @@ class StartScreen final : public rex::ui::ImGuiDialog {
                  "). Download it and restart - your settings, saves, mods and textures stay.";
         }
         return "Getting " + update.tag + ". The game restarts by itself when it's done.";
+      case Action::kTexPack: {
+        const BurstLimitTexPackStatus pack = BurstLimitTexPackGetStatus();
+        using PackState = BurstLimitTexPackStatus::State;
+        switch (pack.state) {
+          case PackState::kError:
+            // (Capitalised; a download carries on where it stopped.)
+            if (pack.error.empty()) return "Press to try again.";
+            return std::string(1, char(std::toupper(static_cast<unsigned char>(pack.error[0])))) +
+                   pack.error.substr(1) + ". Press to try again.";
+          case PackState::kAvailable:
+            return "Download the HD texture pack into textures/replace, check it and prepare it "
+                   "for fast loading.";
+          case PackState::kPreparing:
+            return "Made once on this PC so the HD textures load fast. You can play meanwhile."
+                   + (pack.credit.empty() ? std::string() : " Credit: " + pack.credit);
+          case PackState::kDone:
+            return "The HD texture pack is in and on." +
+                   (pack.credit.empty() ? std::string() : " Credit: " + pack.credit);
+          default:
+            return "You can play meanwhile - it carries on in the background.";
+        }
+      }
+      case Action::kTexPackPage:
+        return "Download the .rar in your browser, extract its replace folder into the game's "
+               "textures folder, then F1 > GRAPHICS > Texture pack: on.";
       case Action::kMods:
         return "Switch the mods in the mods folder on or off.";
       case Action::kSettings:
@@ -1141,6 +1211,10 @@ class StartScreen final : public rex::ui::ImGuiDialog {
     }
     if (selected_ < count && rows[selected_].action == Action::kUpdate &&
         update.state == UpdateInfo::State::kError) {
+      help_color = kRedText;
+    }
+    if (selected_ < count && rows[selected_].action == Action::kTexPack &&
+        BurstLimitTexPackGetStatus().state == BurstLimitTexPackStatus::State::kError) {
       help_color = kRedText;
     }
     const float help_size = 30.0f;
@@ -1357,6 +1431,13 @@ REXCVAR_DEFINE_COMMAND(start_screen_play, PlayCommand, "Debug",
                        "Start screen: Play (for tests through the command pipe)");
 REXCVAR_DEFINE_COMMAND_ARGS(start_screen_key, KeyCommand, "Debug",
                             "Start screen: up / down / a / b (for tests through the command pipe)");
+
+// The lobby's /v1/rooms answer for this version (Training+'s online watch), "" without a lobby URL or on
+// an error. Blocking: call it from a worker thread.
+std::string BurstLimitLobbyRoomsJson(int timeout_ms) {
+  const std::string url = RoomsUrl();
+  return url.empty() ? std::string() : HttpGetText(Widen(url), timeout_ms);
+}
 
 // burstlimit_quickfight.cpp: --quick_fight goes straight into a fight.
 bool BurstLimitQuickFightAtStartup();

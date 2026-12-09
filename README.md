@@ -193,7 +193,7 @@ normal Windows program instead of inside an emulator.
   Ranked use Rollback. See [Rollback netcode](#rollback-netcode-beta---since-080). 0.8.1: no slow motion when the
   other player transforms, a steady 60 FPS, crash fixes, a ping / delay line in the corner of online fights.
   0.8.2: stage transitions work again (no more repeating cinematic), an option / room rule to turn them off.
-  0.8.3: no netcode changes (Training+ is offline only).
+  0.8.3 / 0.8.4: no netcode changes (Training+ is offline only).
 - **Smooth online fights** (`online_input_delay`): every frame's input is sent right away over a side channel
   and both PCs run it a fixed number of frames later (2-8, the host's choice), instead of the game's 3-frame
   packs - no slow motion while the ping stays under the delay. The guest takes the host's online settings, every
@@ -203,6 +203,10 @@ normal Windows program instead of inside an emulator.
   (5 slots, saved), wake-up / after-block / after-hit reversals, guard settings, infinite health / Ki, start
   forms with an instant restart, Reset Location on the ground or in the sky, and info panels with damage,
   attack startup and **frame advantage**. Press **Back** in a Training fight. See [Training+](#training---since-083).
+  0.8.4: the dummy you control walks toward you when you push toward your fighter (like Tekken / SF6), Repeat
+  Action (Mega Crush, Heavy Smash, Aura Spark, steps, dashes, Teleport, Teleport + Attack), After Hit Timing,
+  Stun Gauge (Never Stun), Defense and Hit Property lines, a Training+ entry in the pause menu and Online Rooms
+  Watch.
 
   <img src="res/screenshots/training_practice.png" alt="Training+ panel" width="640">
 
@@ -237,6 +241,16 @@ normal Windows program instead of inside an emulator.
   mip levels (at its scale), and anisotropic filtering applies to replacements of textures the game made
   without mips; and replacements of textures the game reads in a different colour order show the right
   colours (the title screen's Goku / Vegeta art was blue with some packs).
+  Since 0.8.4 big packs load much faster: the first fight with a 3000-image pack went from about 48 s to about
+  8 s (on a hard disk), the same as without a pack - the game keeps an index and a one-time fast copy of the
+  pack in `textures\cache` (`texture_replace_cache`, `texture_replace_cache_folder`).
+  Since 0.8.4 the **HD Texture Pack** can be downloaded in the game: start screen or F1 > GRAPHICS >
+  **Download HD Texture Pack** (Google Drive, 7.4 GB RAR; about 16 GB free disk space while it installs). It is
+  downloaded (resumed if it stops), checked (SHA-256), extracted into `textures\replace` (by the game itself, so
+  it also works on Windows 10, whose own `tar.exe` can't read RAR5, and on Linux / Steam Deck), turned on, and
+  its fast copy is made. If Google Drive's download limit is reached ("too many downloads"), **Open in browser**
+  opens the link: download the `.rar` there and extract its `replace` folder into the `textures` folder next
+  to `burstlimit.exe` (so the images are in `textures\replace`), then turn on **Texture pack**.
 - **Crash fix** (since 0.6.1): a rare crash while a character select or a fight loads ("Call to invalid
   function 0x0") - a race in the game itself, where a render command could still point at a texture the game
   had just freed. Such commands are now skipped.
@@ -479,7 +493,7 @@ Extra options for **offline Training** (Main Menu > Training). Versus, Z Chronic
 changed (Back does nothing extra there). Off: `training_plus = false`.
 
 **Open the panel:** press **Back** during a Training fight (it pauses and opens Training+), or **Back** in the
-Training pause menu (a "BACK  Training+ options" tag shows under it). In the panel: Up / Down move, **A** or Right
+Training pause menu (a "BACK  Training+ options" tag shows under it), or its **Training+** entry (since 0.8.4). In the panel: Up / Down move, **A** or Right
 enters a category, Left / Right change a value, **A** runs an action, **B** goes back (B on the category list
 closes the panel), **Back** closes it - you're back in the pause menu (B or Continue resumes the fight).
 Keyboard: Tab is Back.
@@ -487,7 +501,7 @@ Keyboard: Tab is Back.
 | In the fight | Does |
 |---|---|
 | **Back** | Pause + the Training+ panel |
-| **Back + X** | 1st press: you control the dummy; 2nd: start recording; 3rd: stop and save the slot |
+| **Back + X** | 1st press: you control the dummy (push toward your fighter = the dummy walks toward you); 2nd: start recording; 3rd: stop and save the slot |
 | **Back + Y** | Play the recording slot / stop |
 | **Back + A** | Reset position right away (the game's own reset, no pause menu; Reset Location / swapped sides apply) |
 | **Back + B** | Cancel the recording / stop the playback |
@@ -495,11 +509,11 @@ Keyboard: Tab is Back.
 
 | Category | Options |
 |---|---|
-| Practice Settings | **Opponent Actions** (Game Setting = the game's CPU Settings / Stand / Jump / CPU (Battle) / Recording Playback in a loop), **Neutral Guard** (Game Setting / No Guard / Guard All / After First Hit / Random), **Wake Up Action**, **Action After Block**, **Action After Hit** (Off / Slot 1-5 / Random Slot: the dummy plays that recording on its first free frame - a reversal), **Player / Opponent Health** and **Ki** (Normal / Infinite) |
-| Transformation | **Player / Opponent Transformation** (any form of the two fighters), **Restart With Forms**: the fight starts again in those forms in about 6 s, without the character select (the CPU settings are kept) |
+| Practice Settings | **Opponent Actions** (Game Setting = the game's CPU Settings / Stand / **Repeat Action** / CPU (Battle) / Recording Playback in a loop), **Repeat Action** (Mega Crush, Heavy Smash, Aura Spark, Side Step up / down, Side Dash up / down, Dash Forward, Back Dash, Teleport, Teleport + Attack - about every 1.5 s; teleports are the Vanishing Move, so the dummy enters Aura Spark by itself when its Ki is full), **Neutral Guard** (Game Setting / No Guard / Guard All / After First Hit / Random), **Wake Up Action**, **Action After Block**, **Action After Hit** (Off / Slot 1-5 / Random Slot / one of the Repeat Action moves: the dummy does it on its first free frame - a reversal), **After Hit Timing** (On Recovery / on the 1st-5th hit of your combo / random - Mega Crush combo breakers), **Player / Opponent Health**, **Ki** (Normal / Infinite) and **Stun Gauge** (Normal / Never Stun) |
+| Transformation | **Player / Opponent Transformation** (any form of the two fighters), **Restart With Forms**: the fight starts again in those forms in about 6 s, without the character select (the CPU settings are kept). With a form picked, Back + A is this restart too (the game's own reset puts the fighters back in their base form), so Reset Location Sky / Ground applies only without a start form |
 | Recording | **Recording Slot** (1-5), **Record**, **Play**, **Playback Slot** (the recording slot / Random), **Playback Repeat** (Once / Loop), **Clear Slot**. Recordings are saved in `<user data>\training` and come back next time |
 | Restart / Position | **Reset Location** (Current / Ground / Sky: plays the stage's own transition to its ground or aerial version first when needed, even with `stage_transitions` off; a stage without one resets where it is), **Position** (Default / Swapped Sides), **Reset Position**, **Restart Fight** |
-| Display Settings | **Attack Info** (Hide / Player / Opponent / Both): total damage, combo damage (and % of the health), max combo damage, attack startup (frames), **frame advantage** (+ green, - yellow, red "Punishable" at -7 or worse on block), status, distance; **Frame Info**, **Recording Status** (the REC / PLAY line). The game's own command history and damage numbers stay in Training Settings > Display / Damage |
+| Display Settings | **Attack Info** (Hide / Player / Opponent / Both): total damage, combo damage (and % of the health), max combo damage, attack startup (frames), **frame advantage** (+ green, - yellow, red "Punishable" at -7 or worse on block), status, distance, **Defense** (your frames after Guard / Hit / Evade / Aura Guard, "~" = approximate) and **Hit Property** (Guard Break, Launch, Knockdown, Hit Stun, Blocked); **Frame Info**, **Recording Status** (the REC / PLAY line), **Online Rooms** (Off / Watch: the open Player Match rooms of your version at the top while you train - reads the lobby's room list only). The game's own command history and damage numbers stay in Training Settings > Display / Damage |
 | Shortcuts / Restore All Defaults | The button list; every option back to its default (recordings are kept) |
 
 Frame data is measured live at the game's 60 ticks per second: startup = the frames until the hit (or block)
@@ -614,6 +628,10 @@ lands, advantage = when the defender can act again minus when the attacker can (
 | `texture_replace_async` | `true` | Never wait for a replacement to decode: the original texture shows until it's ready (no stutter). |
 | `texture_replace_preload` | `true` | Decode all the replacements in the background at startup, so they don't stutter the game when first used (keeps them in RAM; skipped for packs bigger than `texture_replace_ram_mb`). |
 | `texture_replace_alpha` | `auto` | How the pack's images store transparency: `auto` (each image is compared with the game's texture it replaces; without one, a sample of the pack decides), `straight` (like the game's own textures) or `premultiplied` (converted to straight when loaded). Wrong = dark soft edges, glows, skies and decals. |
+| `texture_replace_cache` | `true` | Since 0.8.4: keep an index and a fast copy of the pack (made once in the background, about the pack's size) so it loads in seconds. |
+| `texture_replace_cache_folder` | `""` | Where that copy goes (empty = `textures\cache`). Use forward slashes, e.g. `"D:/bl_cache"`. |
+| `texture_pack_url` | the HD Texture Pack (Google Drive) | Since 0.8.4: the pack for F1 > GRAPHICS > Download HD Texture Pack: a .zip / .rar / .7z link, a Google Drive share link or a pack catalog (.toml). Empty = no download item. |
+| `texture_pack_size` / `texture_pack_sha256` / `texture_pack_credit` | the HD Texture Pack's | Since 0.8.4: size in bytes, SHA-256 and credit of the `texture_pack_url` archive (0 / empty = not checked). |
 | `texture_replace_ram_mb` | `3072` | RAM for decoded replacements; past it the least recently used ones are dropped. Raise it for big packs if you have the RAM (e.g. `12288` with 32 GB). |
 | `texture_folder` | *(exe folder)/textures* | Override the textures folder. |
 | `log_level` | `info` | `debug` / `info` / `warning` / `error`. |
@@ -796,7 +814,7 @@ mods/
 
 ## Known issues
 
-- **Rollback netcode is a beta (0.8.0 - 0.8.3)**: it has mostly been tested with two copies on one PC through
+- **Rollback netcode is a beta (0.8.0 - 0.8.4)**: it has mostly been tested with two copies on one PC through
   simulated ping, jitter and packet loss. At a very high ping (above ~200 ms) a transformation can still slow the
   fight down for a moment. If a match desyncs it ends with a notice; if rollback
   gives you trouble, pick **Netcode: Classic** in the Player Match Room Rules and please report it with both

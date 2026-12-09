@@ -53,6 +53,8 @@
 
 #include <fmt/format.h>
 #include <imgui.h>
+#include <nlohmann/json.hpp>
+#include <thread>
 
 #include <rex/cvar.h>
 #include <rex/input/input.h>
@@ -73,8 +75,14 @@
 REXCVAR_DEFINE_BOOL(training_plus, true, "Patches",
                     "Training+: the extended training options (Back in the Training pause menu), recording / "
                     "playback, info panels. Offline Training only.");
+REXCVAR_DEFINE_BOOL(training_pause_item, true, "Patches",
+                    "Training+: a \"Training+\" entry in the Training pause menu (opens the panel)");
 REXCVAR_DEFINE_BOOL(training_probe, false, "Debug", "Training+: log fighter state changes");
 REXCVAR_DEFINE_STRING(training_dummy_word, "", "Debug", "Training+ test: the dummy's consumed word (hex)");
+REXCVAR_DEFINE_INT32(training_test_on_attack, -1, "Debug",
+                     "Training+ test: start training_test_action this many ticks after player 1 starts an attack");
+REXCVAR_DEFINE_STRING(training_test_action, "", "Debug",
+                      "Training+ test: replaces every built-in action's words (hexword:ticks,hexword:ticks...)");
 
 // burstlimit_forms.cpp
 int BurstLimitFormCount(uint32_t character);
@@ -85,11 +93,15 @@ int32_t BurstLimitStageCurrent();
 int32_t BurstLimitStagePartner(int32_t stage);
 void BurstLimitStageTrainingTransition(bool on, int32_t target = -1);
 std::string BurstLimitStagePostTransition();
+// burstlimit_launcher.cpp: the lobby's /v1/rooms answer for this version ("" = no lobby / error).
+std::string BurstLimitLobbyRoomsJson(int timeout_ms);
 // burstlimit_menusound.cpp: 0 move, 1 confirm, 2 back, 3 not possible, 5 open, 6 close.
 void BurstLimitPlayMenuSound(int sound);
 
 REX_EXTERN(__imp__sub_8224E768);
 REX_EXTERN(__imp__sub_821DA1B8);
+REX_EXTERN(__imp__sub_821DD248);
+REX_EXTERN(__imp__sub_82141F20);
 REX_EXTERN(sub_82232AD8);
 REX_EXTERN(sub_8217C690);  // Reset Standing Position (the pause menu's choice 1)  // queue game mode r3 (6 = start the battle with the committed settings)
 
@@ -103,6 +115,9 @@ constexpr uint32_t kPlayers = 0x84239C10;
 constexpr uint32_t kCpuSettings = 0x841B5414;
 constexpr uint32_t kCpuSettingsSize = 7;
 constexpr uint32_t kPauseObject = 0x8423DC98;
+// The pause menu's Training+ entry (see sub_821DD248 below): its texts and its choice.
+constexpr uint32_t kPauseText = 0x7F0, kPauseHelp = 0x7F1;
+constexpr int kPauseChoicePlus = 0x63;
 constexpr uint32_t kPads = 0x8413F5F0;
 constexpr uint32_t kPadSize = 212;
 constexpr uint32_t kSlotTable = 0x8424DB58 + 28;
@@ -113,9 +128,14 @@ constexpr uint32_t kFighterHpMax = 1238;
 constexpr uint32_t kFighterHp2 = 1240;
 constexpr uint32_t kFighterKi = 1244;
 constexpr uint32_t kFighterKiMax = 1246;
+// The gray stun gauge above the health bar (float, 0..1000; measured 2026-12-08: ~3-15 per jab, slow decay,
+// the fighter is stunned when it is full).
+constexpr uint32_t kFighterStun = 0x4E0;
 constexpr uint32_t kFighterAction = 1872;
+constexpr uint32_t kFighterForm = 1202;  // s16, the form the fighter is in now
 constexpr uint32_t kFighterState = 2128;
 constexpr uint32_t kFighterAir = 2148;
+constexpr uint32_t kFighterYaw = 0x458;  // s32 (s16 angle), copy at +0x45C
 
 constexpr uint8_t kBehaviorNothing = 0, kBehaviorGuardAll = 1, kBehaviorGuardAfterHit = 2,
                   kBehaviorBattle = 5, kBehaviorPlayer = 6;
@@ -129,14 +149,90 @@ constexpr uint16_t kPadUp = 0x0001, kPadDown = 0x0002, kPadLeft = 0x0004, kPadRi
 constexpr uint32_t kInputObject = 0x841B4F90;  // the local input task's object (two 80-byte halves)
 constexpr uint32_t kTypeHuman = 1, kTypeCpu = 3;
 
+// Command word horizontal bits (sub_821706B0 / sub_82170480, measured 2026-12-01): 46 / 48 and 32 / 34 are
+// "away from / toward the opponent" (the input task builds them from the stick / D-pad and where the opponent
+// is on screen: player 1 on the left side pressing left gives 46, on the right side 48); 58 / 60 are the raw
+// D-pad left / right. For the dummy, player 1's toward / away is the other way round, so 46 <-> 48 and
+// 32 <-> 34 are swapped; the raw D-pad stays as pressed. Up / down are not changed.
+uint64_t MirrorHorizontal(uint64_t w) {
+  auto swap = [&w](int a, int b) {
+    const uint64_t ba = (w >> a) & 1, bb = (w >> b) & 1;
+    w &= ~((1ull << a) | (1ull << b));
+    w |= (ba << b) | (bb << a);
+  };
+  swap(46, 48);
+  swap(32, 34);
+  return w;
+}
+
 constexpr int kSlots = 5;
+
+// Built-in dummy actions (Opponent Actions "Repeat Action" and the reversals), as command-word sequences in
+// the dummy's own (opponent-relative) bits. Measured on player 1 (2026-12-01): up / down tap = side step
+// (states 4 / 5), up / down double tap = side dash (12-13 / 14-15), forward double tap = dash (8-9), back
+// double tap = back dash (10-11), B + RT = Mega Crush (action 1160), Y + RT = Heavy Smash (1098), LB = Aura
+// Spark (state 40). Teleports (measured 2026-12-01, the manual's "Vanishing Move"): only in Aura Spark mode
+// (fighter +0xC1C != 0 while it lasts; LB with a full Ki gauge enters it, LB with less charges Ki): LB alone =
+// teleport behind the opponent and strike (state 41 action 390, then an attack 27 / 396), LB + left / right =
+// teleport behind without the attack (41 / 390, then free). Up / down with LB strike too.
+constexpr uint64_t kWFwd = 0x1001000000000000ull, kWBack = 0x0400400000000000ull, kWUp = 0x2002002000000000ull,
+                   kWDown = 0x0800801000000000ull, kWMegaCrush = 0x0050044000000000ull,
+                   kWHeavySmash = 0x0060084000000000ull, kWAuraSpark = 0x0200200000000000ull;
+struct Action {
+  const char* name;
+  std::vector<std::pair<uint64_t, int>> steps;  // word, ticks
+};
+const std::vector<Action>& Actions() {
+  static const std::vector<Action> actions = {
+      {"Mega Crush", {{kWMegaCrush, 6}, {0, 4}}},
+      {"Heavy Smash", {{kWHeavySmash, 6}, {0, 4}}},
+      {"Aura Spark", {{0, 2}, {kWAuraSpark, 6}, {0, 4}}},  // (2 free ticks first: from the guard stance LB alone did nothing)
+      {"Side Step Up", {{kWUp, 4}, {0, 6}}},
+      {"Side Step Down", {{kWDown, 4}, {0, 6}}},
+      {"Side Dash Up", {{kWUp, 4}, {0, 3}, {kWUp, 4}, {0, 6}}},
+      {"Side Dash Down", {{kWDown, 4}, {0, 3}, {kWDown, 4}, {0, 6}}},
+      {"Dash Forward", {{kWFwd, 4}, {0, 3}, {kWFwd, 4}, {0, 6}}},
+      {"Back Dash", {{kWBack, 4}, {0, 3}, {kWBack, 4}, {0, 6}}},
+      {"Teleport", {{kWAuraSpark | kWBack, 4}, {0, 6}}},
+      {"Teleport + Attack", {{kWAuraSpark, 4}, {0, 6}}},
+  };
+  return actions;
+}
+int ActionCount() { return int(Actions().size()); }
+constexpr int kActTeleport = 9, kActTeleportAttack = 10, kActAuraSpark = 2;
+constexpr uint32_t kFighterAuraMode = 0xC1C;  // != 0 while the fighter is in Aura Spark mode
+std::vector<uint64_t> ActionWords(int index) {
+  std::vector<uint64_t> words;
+  if (const std::string& test = REXCVAR_GET(training_test_action); !test.empty()) {
+    size_t at = 0;
+    while (at < test.size()) {
+      size_t end = test.find(',', at);
+      if (end == std::string::npos) end = test.size();
+      const std::string item = test.substr(at, end - at);
+      const size_t colon = item.find(':');
+      const uint64_t w = std::strtoull(item.c_str(), nullptr, 16);
+      const int n = colon == std::string::npos ? 1 : std::atoi(item.c_str() + colon + 1);
+      words.insert(words.end(), size_t(std::clamp(n, 1, 600)), w);
+      at = end + 1;
+    }
+    return words;
+  }
+  if (index < 0 || index >= ActionCount()) return words;
+  for (const auto& [w, n] : Actions()[size_t(index)].steps) words.insert(words.end(), size_t(n), w);
+  return words;
+}
+// Reversal / playback choice values: 0 off, 1-5 slot, 6 random slot, 7 + i action i.
+constexpr int kChoiceAction = kSlots + 2;
+int ChoiceCount() { return kChoiceAction + ActionCount(); }
+// Playback "slot" of an action (its words in g_action_words).
+constexpr int kActionSlot = 1000;
 constexpr size_t kMaxRecordTicks = 60 * 20;  // 20 s
 // Frame disadvantage on block at which the panels say "Punishable": the fastest move measured, Goku's X jab,
 // starts in 7 frames (7F, +6 on hit, +0 on block; progress.md), so at -7 or worse a jab hits first.
 constexpr int kPunish = 7;
 
 // ------------------------------------------------------------------ settings
-enum OppAction { kOppGame, kOppStand, kOppJump, kOppCpu, kOppPlayback, kOppCount };
+enum OppAction { kOppGame, kOppStand, kOppRepeat, kOppCpu, kOppPlayback, kOppCount };
 enum Guard { kGuardGame, kGuardNone, kGuardAll, kGuardAfterHit, kGuardRandom, kGuardCount };
 enum Gauge { kGaugeNormal, kGaugeInfinite, kGaugeCount };
 
@@ -146,8 +242,11 @@ struct Settings {
   std::atomic<int> wake_slot{0};  // 0 off, 1-5 slot, 6 random
   std::atomic<int> block_slot{0};
   std::atomic<int> hit_slot{0};
+  std::atomic<int> hit_n{0};      // Action After Hit: 0 on recovery, 1-5 at that hit of a combo, 6 random 1-5
+  std::atomic<int> opp_move{0};   // Repeat Action: the action
   std::atomic<int> hp[2] = {kGaugeNormal, kGaugeNormal};
   std::atomic<int> ki[2] = {kGaugeNormal, kGaugeNormal};
+  std::atomic<int> stun[2] = {0, 0};  // Stun Gauge: 0 normal, 1 never stun (the gauge kept empty)
   std::atomic<int> form[2] = {0, 0};
   std::atomic<int> slot{1};       // the recording slot 1-5
   std::atomic<int> play_slot{0};  // 0 = the recording slot, 1 = random
@@ -157,6 +256,7 @@ struct Settings {
   std::atomic<int> info{3};       // 0 off, 1 player, 2 opponent, 3 both
   std::atomic<int> frames{1};
   std::atomic<int> hud{1};
+  std::atomic<int> online_watch{0};  // Online Rooms: 0 off, 1 watch the lobby's open rooms while training
 };
 Settings g_set;
 
@@ -181,6 +281,8 @@ struct Playback {
   bool loop = false;
 };
 Playback g_play;  // game thread
+std::vector<uint64_t> g_action_words;  // game thread: the action being played (slot kActionSlot)
+std::atomic<int> g_play_action_shown{-1};
 std::atomic<int> g_play_slot_shown{-1};
 std::atomic<int> g_play_tick_shown{0};
 std::atomic<int> g_play_len_shown{0};
@@ -192,6 +294,7 @@ std::atomic<bool> g_req_reset{false};
 std::atomic<bool> g_req_restart{false};
 std::atomic<bool> g_req_save{false};
 std::atomic<bool> g_open_panel{false};
+std::atomic<bool> g_plus_reopen{false};  // the pause menu's Training+ entry was picked
 std::atomic<bool> g_panel_open{false};
 // When the panel last closed: the Back that closed it must not open it again when it's released.
 std::atomic<int64_t> g_panel_closed_ms{0};
@@ -217,6 +320,13 @@ struct SideInfo {
   bool advantage_block = false;
   int state = 0;
   bool air = false;
+  // The fighter's last defense, from its own side: what it did (Guard / Hit / Evade / Aura Guard) and the
+  // frames it got back (+ = it could act first).
+  const char* def_context = nullptr;
+  int def_advantage = 0;
+  bool def_approx = false;
+  // The last attack's hit properties (Guard Break / Launch / Knockdown / Hit Stun / Blocked; ~ = a string).
+  std::string props;
 };
 std::mutex g_info_mutex;
 SideInfo g_info[2];
@@ -322,7 +432,7 @@ Pad HostPad() {
 bool Actionable(int state) {
   return state == 0 || state == 1 || state == 2 || state == 3 || state == 6 || state == 7 || state == 52;
 }
-bool HitState(int state) { return state >= 31 && state <= 37; }
+bool HitState(int state) { return state >= 29 && state <= 37; }  // 29 / 30: hit by a ki blast
 bool BlockState(int state) { return state == 38; }
 
 const char* StatusName(int state, bool air) {
@@ -344,31 +454,36 @@ void SaveSettingsFile() {
   std::ofstream f(g_dir / "settings.txt", std::ios::trunc);
   if (!f) return;
   f << "opp_action=" << g_set.opp_action << "\nguard=" << g_set.guard << "\nwake_slot=" << g_set.wake_slot
-    << "\nblock_slot=" << g_set.block_slot << "\nhit_slot=" << g_set.hit_slot << "\nhp0=" << g_set.hp[0]
+    << "\nblock_slot=" << g_set.block_slot << "\nhit_slot=" << g_set.hit_slot << "\nhit_n=" << g_set.hit_n
+    << "\nopp_move=" << g_set.opp_move << "\nhp0=" << g_set.hp[0]
     << "\nhp1=" << g_set.hp[1] << "\nki0=" << g_set.ki[0] << "\nki1=" << g_set.ki[1]
     << "\nslot=" << g_set.slot << "\nplay_slot=" << g_set.play_slot << "\nplay_loop=" << g_set.play_loop
     << "\nswapped=" << g_set.swapped << "\nreset_loc=" << g_set.reset_loc << "\ninfo=" << g_set.info << "\nframes=" << g_set.frames
-    << "\nhud=" << g_set.hud << "\n";
+    << "\nhud=" << g_set.hud << "\nonline_watch=" << g_set.online_watch << "\nstun0=" << g_set.stun[0]
+    << "\nstun1=" << g_set.stun[1] << "\n";
 }
 
-void LoadSettingsFile() {
-  std::ifstream f(g_dir / "settings.txt");
-  std::string line;
+// One "key=value" settings line (the settings file, and the training_set test command).
+void ApplySettingLine(const std::string& line) {
   auto set = [](std::atomic<int>& a, int v, int lo, int hi) { a.store(std::clamp(v, lo, hi)); };
-  while (std::getline(f, line)) {
+  {
     const size_t eq = line.find('=');
-    if (eq == std::string::npos) continue;
+    if (eq == std::string::npos) return;
     const std::string k = line.substr(0, eq);
     const int v = std::atoi(line.c_str() + eq + 1);
     if (k == "opp_action") set(g_set.opp_action, v, 0, kOppCount - 1);
     else if (k == "guard") set(g_set.guard, v, 0, kGuardCount - 1);
-    else if (k == "wake_slot") set(g_set.wake_slot, v, 0, kSlots + 1);
-    else if (k == "block_slot") set(g_set.block_slot, v, 0, kSlots + 1);
-    else if (k == "hit_slot") set(g_set.hit_slot, v, 0, kSlots + 1);
+    else if (k == "wake_slot") set(g_set.wake_slot, v, 0, ChoiceCount() - 1);
+    else if (k == "block_slot") set(g_set.block_slot, v, 0, ChoiceCount() - 1);
+    else if (k == "hit_slot") set(g_set.hit_slot, v, 0, ChoiceCount() - 1);
+    else if (k == "hit_n") set(g_set.hit_n, v, 0, 6);
+    else if (k == "opp_move") set(g_set.opp_move, v, 0, ActionCount() - 1);
     else if (k == "hp0") set(g_set.hp[0], v, 0, kGaugeCount - 1);
     else if (k == "hp1") set(g_set.hp[1], v, 0, kGaugeCount - 1);
     else if (k == "ki0") set(g_set.ki[0], v, 0, kGaugeCount - 1);
     else if (k == "ki1") set(g_set.ki[1], v, 0, kGaugeCount - 1);
+    else if (k == "stun0") set(g_set.stun[0], v, 0, 1);
+    else if (k == "stun1") set(g_set.stun[1], v, 0, 1);
     else if (k == "slot") set(g_set.slot, v, 1, kSlots);
     else if (k == "play_slot") set(g_set.play_slot, v, 0, 1);
     else if (k == "play_loop") set(g_set.play_loop, v, 0, 1);
@@ -377,6 +492,27 @@ void LoadSettingsFile() {
     else if (k == "info") set(g_set.info, v, 0, 3);
     else if (k == "frames") set(g_set.frames, v, 0, 1);
     else if (k == "hud") set(g_set.hud, v, 0, 1);
+    else if (k == "online_watch") set(g_set.online_watch, v, 0, 1);
+    else if (k == "test_form0") set(g_set.form[0], v, 0, 7);  // (training_set only: the next restart's forms)
+    else if (k == "test_form1") set(g_set.form[1], v, 0, 7);
+  }
+}
+
+void LoadSettingsFile() {
+  std::ifstream f(g_dir / "settings.txt");
+  std::string line;
+  bool has_opp_move = false;
+  bool any = false;
+  while (std::getline(f, line)) {
+    ApplySettingLine(line);
+    any = true;
+    has_opp_move |= line.rfind("opp_move=", 0) == 0;
+  }
+  // A settings file from 0.8.3 (no opp_move line yet): its Opponent Actions 2 was "Jump", now "Repeat Action"
+  // (Mega Crush every 1.5 s) - Stand instead.
+  if (any && !has_opp_move && g_set.opp_action.load() == kOppRepeat) {
+    g_set.opp_action.store(kOppStand);
+    REXLOG_INFO("[Training] settings from 0.8.3: Opponent Actions Jump (removed) -> Stand");
   }
 }
 
@@ -425,6 +561,67 @@ size_t RecordingLength(int slot) {
   return (slot >= 0 && slot < kSlots) ? g_recs[size_t(slot)].size() : 0;
 }
 
+// ------------------------------------------------------------------ online watch
+// Training while waiting for an online match: with Online Rooms on, a worker reads the lobby's open rooms of
+// this version (GET /v1/rooms, what the start screen shows; read only, no lobby socket, no session) every
+// 10 s while Training+ is up, shows them at the top, and announces a new one ("Pause > Main Menu > Online
+// to join"). The match itself still goes through the game's own Player Match screens.
+struct OnlineWatch {
+  bool valid = false;   // a successful read
+  bool error = false;   // the last read failed
+  int online = 0, open = 0;
+  std::vector<std::string> hosts;  // open listed rooms of this version (their hosts)
+};
+std::mutex g_online_mutex;
+OnlineWatch g_online;
+std::atomic<bool> g_online_active{false};  // Training+ is up (set by the game thread)
+std::atomic<bool> g_online_thread{false};
+
+void OnlineWatchThread() {
+  std::vector<std::string> seen;
+  bool first = true;
+  int64_t next = 0;
+  for (;;) {
+    std::this_thread::sleep_for(std::chrono::milliseconds(250));
+    if (!g_online_active.load() || !g_set.online_watch.load()) {
+      first = true;  // a new watch: the rooms already open aren't "new"
+      next = 0;
+      continue;
+    }
+    if (NowMs() < next) continue;
+    next = NowMs() + 10000;
+    const std::string body = BurstLimitLobbyRoomsJson(5000);
+    OnlineWatch w;
+    try {
+      const nlohmann::json j = nlohmann::json::parse(body);
+      w.valid = true;
+      w.online = j.value("online_version", 0);
+      w.open = 0;
+      for (const auto& room : j.value("rooms", nlohmann::json::array())) {
+        if (!room.is_object() || room.value("players", 1) >= room.value("max", 2)) continue;
+        ++w.open;
+        w.hosts.push_back(room.value("host", std::string("?")));
+      }
+    } catch (...) {
+      w.error = true;
+    }
+    if (w.valid) {
+      for (const std::string& h : w.hosts) {
+        if (!first && std::find(seen.begin(), seen.end(), h) == seen.end()) {
+          Notice(fmt::format("Online: {} opened a room - Pause > Main Menu > Online to join", h), 6000);
+          BurstLimitPlayMenuSound(5);
+          REXLOG_INFO("[Training] online watch: new room by {}", h);
+        }
+      }
+      seen = w.hosts;
+      first = false;
+    }
+    std::lock_guard<std::mutex> lock(g_online_mutex);
+    if (w.valid || !g_online.valid) g_online = w;
+    else g_online.error = true;
+  }
+}
+
 // ------------------------------------------------------------------ game thread
 struct Measure {
   int64_t attack_start = -1;  // tick the attacker left a free state
@@ -433,6 +630,14 @@ struct Measure {
   bool waiting = false;       // after a contact, until both are free
   int64_t att_free = -1, def_free = -1;
   int startup = -1;
+  bool evaded = false;       // the defender stepped / dashed during this attack
+  bool aura_guard = false;   // the defender was in Aura Spark (state 40) at the contact
+  int contacts = 0;          // contacts of this attack (a string: the reading is for the last one)
+  // Hit properties, from the defender's reaction (measured 2026-12-01): a hit while it was guarding (guard
+  // stance 1 / block 38 just before) = Guard Break (Heavy Smash Y + RT: guard 1 -> hit 37); launched states
+  // 33-36 = Launch (LT, Mega Crush); down state 31 before it is free again = Knockdown (Y smash, Mega Crush).
+  int def_guard_state = 0;   // the defender's last state that wasn't a hit state, during this attack
+  bool guard_break = false, launch = false, knockdown = false, any_hit = false, any_block = false;
 };
 
 struct GameState {
@@ -450,12 +655,15 @@ struct GameState {
   int written_behavior = -1;
   int guard_neutral_ticks = 0;
   int random_guard = 0;
+  int64_t aura_prep_tick = -1000;  // the last automatic Aura Spark for a teleport action
   std::mt19937 rng{12345};
   bool restore_cpu = false;    // a restart is on its way
   int restore_ready = 0;       // the new fight is loaded: restore (at READY? and again at FIGHT!)
   uint8_t saved_cpu[kCpuSettingsSize] = {};
   int swap_in = 0;
   int open_after_pause = 0;
+  int plus_reopen_wait = 0;
+  int64_t restart_wait_until = -1;  // a restart waiting for a stage transition to end (tick_any)
   int64_t start_seen_tick = -1000;  // the last tick player 1's own Start was down
   int start_ticks = 0;
   // Reset Location Ground / Sky: the transition on its way, then the reset.
@@ -464,7 +672,10 @@ struct GameState {
   bool loc_posted = false;
   int64_t loc_arrived = -1;   // tick the fight was on the wanted stage with no cinematic
   int32_t ground_stage = -1;  // the fight's own ground stage (its stage at the start, when a ground one)
+  int loaded_form[2] = {0, 0};  // the start forms this fight was loaded with
   Measure meas[2];
+  int dummy_hits = 0;  // hits of the current combo on the dummy
+  int hit_target = 0;  // the hit that starts Action After Hit (hit_n)
 };
 GameState g;
 
@@ -485,6 +696,31 @@ int PickSlot(int setting) {
 
 int PlaybackSlot() { return g_set.play_slot.load() ? PickSlot(kSlots + 1) : g_set.slot.load() - 1; }
 
+void StartAction(int action, const char* why) {
+  // A teleport only exists in Aura Spark mode: out of it, the dummy enters Aura Spark first (full Ki), or
+  // nothing happens (with less Ki, LB would only charge).
+  if ((action == kActTeleport || action == kActTeleportAttack) && REXCVAR_GET(training_test_action).empty()) {
+    auto* m = Mem();
+    const uint32_t f = m ? Fighter(m, 1) : 0;
+    if (f && Load<uint32_t>(m, f + kFighterAuraMode) == 0) {
+      if (Load<int16_t>(m, f + kFighterKi) >= Load<int16_t>(m, f + kFighterKiMax)) {
+        Notice("Teleport needs Aura Spark: the opponent enters it first", 2500);
+        action = kActAuraSpark;
+      } else {
+        Notice("Teleport needs Aura Spark (full Ki) - set Opponent Ki: Infinite", 2500);
+        REXLOG_INFO("[Training] action {} skipped: no Aura Spark, Ki not full ({})", Actions()[size_t(action)].name, why);
+        return;
+      }
+    }
+  }
+  g_action_words = ActionWords(action);
+  if (g_action_words.empty()) return;
+  g_play = Playback{true, kActionSlot, 0, g_action_words.size(), false};
+  g_play_slot_shown.store(-1);
+  g_play_action_shown.store(action);
+  REXLOG_INFO("[Training] action {} ({})", Actions()[size_t(action)].name, why);
+}
+
 void StartPlayback(int slot, bool loop, const char* why) {
   const size_t length = RecordingLength(slot);
   if (slot < 0 || !length) {
@@ -504,6 +740,17 @@ void StopPlayback(const char* why) {
   }
   g_play.active = false;
   g_play_slot_shown.store(-1);
+  g_play_action_shown.store(-1);
+}
+
+// A reversal / playback choice (0 off, slots, random slot, actions).
+void StartChoice(int choice, const char* why) {
+  if (choice >= kChoiceAction) {
+    StartAction(choice - kChoiceAction, why);
+    return;
+  }
+  const int slot = PickSlot(choice);
+  if (slot >= 0) StartPlayback(slot, false, why);
 }
 
 void RecordButton() {
@@ -556,7 +803,7 @@ void UpdateBehavior(rex::memory::Memory* m, int dummy_state) {
   const bool driving = g_play.active || g_rec_state.load() != int(RecState::kIdle) ||
                        !REXCVAR_GET(training_dummy_word).empty();
   const int opp = g_set.opp_action.load();
-  if (driving || opp == kOppJump || opp == kOppPlayback) {
+  if (driving || opp == kOppRepeat || opp == kOppPlayback) {
     SetBehavior(m, kBehaviorPlayer);
     return;
   }
@@ -606,16 +853,47 @@ void ApplyGauges(rex::memory::Memory* m, uint32_t f, int p) {
       Store<int16_t>(m, f + kFighterKi, max);
     }
   }
+  if (g_set.stun[p].load() && Load<uint32_t>(m, f + kFighterStun) != 0) {
+    Store<uint32_t>(m, f + kFighterStun, 0);  // Never Stun: the gauge stays empty (0.0f)
+  }
 }
 
 // Frame data for attacker `att`: startup = ticks from leaving a free state to the first contact
 // (+1: the first active frame counts); advantage = tick the defender is free again minus the tick
 // the attacker is free again, after the last contact.
+bool EvadeState(int state) { return (state >= 4 && state <= 5) || (state >= 8 && state <= 15); }
+
 void UpdateMeasure(int att, int s_att, int s_def, int p_att, int p_def, bool hit_contact, bool block_contact) {
   Measure& ms = g.meas[att];
+  const int def = 1 - att;
   if (Actionable(p_att) && !Actionable(s_att) && !HitState(s_att) && !BlockState(s_att)) {
     ms.attack_start = g.tick;
     ms.startup = -1;
+    ms.evaded = false;
+    ms.contacts = 0;
+    ms.def_guard_state = p_def;
+    ms.guard_break = ms.launch = ms.knockdown = ms.any_hit = ms.any_block = false;
+  }
+  if (ms.attack_start >= 0 || ms.waiting) {
+    if (hit_contact && (ms.def_guard_state == 1 || BlockState(ms.def_guard_state))) ms.guard_break = true;
+    if (!HitState(s_def)) ms.def_guard_state = s_def;
+    if (ms.contacts > 0 || hit_contact) {
+      if (s_def >= 33 && s_def <= 36) ms.launch = true;
+      if (s_def == 31) ms.knockdown = true;
+    }
+    ms.any_hit |= hit_contact;
+    ms.any_block |= block_contact;
+  }
+  if (ms.attack_start >= 0 && !ms.waiting && EvadeState(s_def)) ms.evaded = true;
+  // An attack that ends with no contact while the defender stepped / dashed away: an evade, measured from the
+  // attacker's free frame to the defender's.
+  if (ms.attack_start >= 0 && !ms.waiting && ms.contacts == 0 && ms.evaded && Actionable(s_att) && !Actionable(p_att)) {
+    ms.waiting = true;
+    ms.contact = g.tick;
+    ms.contact_block = false;
+    ms.att_free = g.tick;
+    ms.def_free = Actionable(s_def) ? g.tick : -1;
+    ms.aura_guard = false;
   }
   if (hit_contact || block_contact) {
     if (ms.attack_start >= 0 && ms.startup < 0) {
@@ -628,19 +906,42 @@ void UpdateMeasure(int att, int s_att, int s_def, int p_att, int p_def, bool hit
     ms.waiting = true;
     ms.att_free = -1;
     ms.def_free = -1;
+    ms.aura_guard = s_def == 40;
+    ms.evaded = false;
+    ++ms.contacts;
   }
   (void)p_def;
+  // The hit properties so far (shown from the first contact on: a Heavy Smash's guard crush or a launch can
+  // take seconds to end).
+  if (ms.contacts > 0 && (ms.attack_start >= 0 || ms.waiting)) {
+    std::string props;
+    auto add = [&props](const char* t) { props += (props.empty() ? "" : " / ") + std::string(t); };
+    if (ms.guard_break) add("Guard Break");
+    if (ms.launch) add("Launch");
+    if (ms.knockdown) add("Knockdown");
+    if (props.empty()) props = ms.any_hit ? "Hit Stun" : "Blocked";
+    if (ms.contacts > 1) props += " ~";
+    std::lock_guard<std::mutex> lock(g_info_mutex);
+    if (g_info[att].props != props) g_info[att].props = props;
+  }
   if (ms.waiting) {
     if (ms.att_free < 0 && Actionable(s_att)) ms.att_free = g.tick;
     if (ms.def_free < 0 && Actionable(s_def)) ms.def_free = g.tick;
     if (ms.att_free >= 0 && ms.def_free >= 0) {
       ms.waiting = false;
       const int adv = int(ms.def_free - ms.att_free);
+      const bool evade = ms.contacts == 0;
       {
         std::lock_guard<std::mutex> lock(g_info_mutex);
-        g_info[att].advantage = adv;
-        g_info[att].advantage_valid = true;
-        g_info[att].advantage_block = ms.contact_block;
+        if (!evade) {
+          g_info[att].advantage = adv;
+          g_info[att].advantage_valid = true;
+          g_info[att].advantage_block = ms.contact_block;
+        }
+        // The defender's own view: frames it gets back (+ = it acts first).
+        g_info[def].def_context = evade ? "Evade" : ms.aura_guard ? "Aura Guard" : ms.contact_block ? "Guard" : "Hit";
+        g_info[def].def_advantage = -adv;
+        g_info[def].def_approx = evade || ms.aura_guard || ms.contacts > 1;
       }
       REXLOG_INFO("[Training] frames: P{} startup {} on {} advantage {:+d}", att + 1, ms.startup,
                   ms.contact_block ? "block" : "hit", adv);
@@ -685,10 +986,12 @@ void NewBattle(rex::memory::Memory* m) {
     g_chars[p].store(Load<uint16_t>(m, request + uint32_t(p) * 0x50));
     g_max_form[p].store(Load<uint16_t>(m, request + uint32_t(p) * 0x50 + 4));
     g_set.form[p].store(Load<uint16_t>(m, request + uint32_t(p) * 0x50 + 6));
+    g.loaded_form[p] = g_set.form[p].load();
   }
-  REXLOG_INFO("[Training] Training+ on: P1 character {} form {} (max {}), P2 character {} form {} (max {})",
+  REXLOG_INFO("[Training] Training+ on: P1 character {} form {} (max {}), P2 character {} form {} (max {}), stage {}",
               g_chars[0].load(), g_set.form[0].load(), g_max_form[0].load(), g_chars[1].load(),
-              g_set.form[1].load(), g_max_form[1].load());
+              g_set.form[1].load(), g_max_form[1].load(), BurstLimitStageCurrent());
+  g.restart_wait_until = -1;
 }
 
 void Reversals(int dummy_state, int prev_state) {
@@ -708,9 +1011,24 @@ void Reversals(int dummy_state, int prev_state) {
     setting = g_set.hit_slot.load();
     why = "after hit";
   }
-  if (setting) {
-    const int slot = PickSlot(setting);
-    if (slot >= 0) StartPlayback(slot, false, why);
+  // (Action After Hit at a chosen hit of the combo is started by HitReversal instead.)
+  if (setting && !(HitState(prev_state) && g_set.hit_n.load() != 0)) StartChoice(setting, why);
+}
+
+// Action After Hit at the Nth hit of a combo (hit_n 1-5, 6 = random 1-5 picked per combo): started on that
+// hit, while the dummy is still in hit stun - only what the game lets a hit fighter do comes out.
+void HitReversal(bool hit_now, bool combo_over) {
+  if (combo_over) {
+    g.dummy_hits = 0;
+    g.hit_target = 0;
+  }
+  const int n = g_set.hit_n.load();
+  if (!hit_now || n == 0 || !g_set.hit_slot.load()) return;
+  if (g.dummy_hits == 0) g.hit_target = n == 6 ? 1 + int(g.rng() % 5) : n;
+  ++g.dummy_hits;
+  if (g.dummy_hits == g.hit_target && !g_play.active && g_rec_state.load() == int(RecState::kIdle)) {
+    REXLOG_INFO("[Training] after hit {} of the combo", g.dummy_hits);
+    StartChoice(g_set.hit_slot.load(), "after hit N");
   }
 }
 
@@ -748,6 +1066,7 @@ void BurstLimitTrainingTick(rex::memory::Memory* memory) {
       g.loc_want = -1;
       BurstLimitStageTrainingTransition(false);
       g.active = false;
+      g_online_active.store(false);
       g_paused_menu.store(false);
       StopPlayback("left training");
       g_rec_state.store(int(RecState::kIdle));
@@ -759,6 +1078,7 @@ void BurstLimitTrainingTick(rex::memory::Memory* memory) {
   const uint32_t battle = Load<uint32_t>(memory, kBattlePointer);
   if (!g.active || battle != g.battle) {
     g.active = true;
+    g_online_active.store(true);
     g.battle = battle;
     NewBattle(memory);
   }
@@ -805,6 +1125,15 @@ void BurstLimitTrainingTick(rex::memory::Memory* memory) {
       }
     }
   }
+  // (the game takes no Start for a moment after the pause menu closes: wait 20 ticks of fight first)
+  if (!g_plus_reopen.load() || paused) g.plus_reopen_wait = 0;
+  if (g_plus_reopen.load() && !paused && ++g.plus_reopen_wait >= 20) {
+    g_plus_reopen.store(false);
+    REXLOG_INFO("[Training] pause menu again for the Training+ panel");
+    g.start_seen_tick = -1000;  // (the Start that opened the pause menu doesn't hold this one back)
+    PressStart();
+    g.open_after_pause = 90;
+  }
   if (g.open_after_pause > 0) {
     --g.open_after_pause;
     if (menu) {
@@ -836,7 +1165,37 @@ void BurstLimitTrainingTick(rex::memory::Memory* memory) {
   }
   if (g_req_record.exchange(false)) RecordButton();
   if (g_req_play.exchange(false)) StartPlayback(PlaybackSlot(), g_set.play_loop.load() != 0, "panel");
-  if (g_req_restart.exchange(false)) {
+  // A restart in the middle of a stage transition (Reset Location Ground / Sky on its way, or any stage cinematic in
+  // the fight) waits for it to end first (user report 2026-12-08: Restart With Forms picked while the Ground reset's
+  // transition was still running - the restarted Plains fight showed only the sky). Paused in the menu: Continue,
+  // so the transition can finish. At most 15 s.
+  bool restart_go = true;
+  if (g_req_restart.load()) {
+    const uint32_t bt = Load<uint32_t>(memory, kBattlePointer);
+    const bool cine = bt && Load<uint32_t>(memory, kPhase) >= 2 && Load<uint16_t>(memory, bt + 574) != 0;
+    if (g.loc_want >= 0 || cine) {
+      if (g.restart_wait_until < 0) {
+        g.restart_wait_until = g.tick_any + 60 * 15;
+        REXLOG_INFO("[Training] restart waits for the stage transition (location reset {}, cinematic {})", g.loc_want, cine);
+        Notice("Restart after the stage transition...", 2500);
+        if (menu) {
+          g_force_set_ms.store(NowMs());
+          g_force_choice.store(0);  // Continue: the transition runs on
+        }
+      }
+      if (g.tick_any < g.restart_wait_until) {
+        restart_go = false;
+      } else {
+        REXLOG_WARN("[Training] restart: the stage transition didn't end in 15 s - restarting anyway");
+      }
+    }
+  }
+  if (restart_go && g_req_restart.exchange(false)) {
+    g.restart_wait_until = -1;
+    if (g.loc_want >= 0) {
+      g.loc_want = -1;
+      BurstLimitStageTrainingTransition(false);
+    }
     for (uint32_t i = 0; i < kCpuSettingsSize; ++i) {
       g.saved_cpu[i] = Load<uint8_t>(memory, kCpuSettings + i);
     }
@@ -857,6 +1216,21 @@ void BurstLimitTrainingTick(rex::memory::Memory* memory) {
     return;
   }
   ++g.tick;
+  {
+    // Test hook: a new training_test_action string starts it once at once (the dummy otherwise as set).
+    static std::string last_test;
+    const std::string& test = REXCVAR_GET(training_test_action);
+    if (test != last_test) {
+      last_test = test;
+      if (!test.empty() && !g_play.active && REXCVAR_GET(training_test_on_attack) < 0) StartAction(0, "test");
+    }
+    static int64_t test_at = -1;
+    if (!test.empty() && REXCVAR_GET(training_test_on_attack) >= 0) {
+      const int s0 = int(Load<uint32_t>(memory, f0 + kFighterState));
+      if (s0 == 27 && Actionable(g.prev_state[0])) test_at = g.tick + REXCVAR_GET(training_test_on_attack);
+      if (test_at == g.tick && !g_play.active) StartAction(0, "test on attack");
+    }
+  }
   // Instant reset (Back + A): the game's own Reset Standing Position routine - what the pause menu's
   // choice 1 runs (sub_8217C690 -> sub_8217BE00) - called here on the game thread, before the battle
   // runs this tick. No pause menu, no forced choice.
@@ -864,8 +1238,15 @@ void BurstLimitTrainingTick(rex::memory::Memory* memory) {
     const uint32_t battle = Load<uint32_t>(memory, kBattlePointer);
     REXLOG_INFO("[Training] reset position (direct) on stage {}, battle state +224 = {}", BurstLimitStageCurrent(),
                 Load<uint32_t>(memory, battle + 224));
+    // The reset re-reads the players' types from the match request: the dummy must be the CPU there (with
+    // type 1 it ends up driven by nothing - no command step any more); DummyPadForTick sets 1 again next tick.
+    const uint32_t request = Load<uint32_t>(memory, kRequestPointer);
+    if (request && Readable(memory, request + 0x58, 4)) Store<uint32_t>(memory, request + 0x58, kTypeCpu);
     rex::ppc::GuestToHostFunction<void>(sub_8217C690);
     if (g_set.swapped.load()) g.swap_in = 3;
+    // A new start: no reading carried over from before the reset (an attack still "waiting" gave -105 frames).
+    g.meas[0] = Measure{};
+    g.meas[1] = Measure{};
   };
   if (g.ground_stage < 0) {
     const int32_t st = BurstLimitStageCurrent();
@@ -874,6 +1255,32 @@ void BurstLimitTrainingTick(rex::memory::Memory* memory) {
   if (g_req_reset.exchange(false)) {
     StopPlayback("reset");
     CancelRecording();
+    // The chosen start forms (Transformation) differ from the forms the fighters are in now: the reset is
+    // the forms restart (the engine can't change a form without loading it - about 6 s).
+    {
+      const uint32_t f0 = Fighter(memory, 0), f1 = Fighter(memory, 1);
+      bool differ = false;
+      for (int p = 0; p < 2; ++p) {
+        const uint32_t f = p ? f1 : f0;
+        // Only when forms are in use for that fighter (a start form other than Normal chosen, or the choice
+        // differs from what the fight was loaded with): a fighter that transformed with RB during a Normal
+        // start keeps the game's plain reset.
+        const bool active = g_set.form[p].load() != 0 || g_set.form[p].load() != g.loaded_form[p];
+        if (f && active && int(Load<int16_t>(memory, f + kFighterForm)) != g_set.form[p].load()) differ = true;
+        // The game's own reset (sub_8217C690) puts both fighters back in their base form (it clears the match
+        // request's start form, +6): with a start form chosen, a plain reset would lose it and the next Back + A
+        // would restart - every other reset. So with a start form chosen the reset is always the forms restart.
+        if (f && g_set.form[p].load() != 0) differ = true;
+      }
+      if (differ) {
+        REXLOG_INFO("[Training] reset: forms {} / {} wanted, {} / {} on: restart with forms", g_set.form[0].load(),
+                    g_set.form[1].load(), f0 ? Load<int16_t>(memory, f0 + kFighterForm) : -1,
+                    f1 ? Load<int16_t>(memory, f1 + kFighterForm) : -1);
+        Notice("Applying the chosen forms (restart)...", 3000);
+        g_req_restart.store(true);
+        return;
+      }
+    }
     const int loc = g_set.reset_loc.load();
     const int32_t cur = BurstLimitStageCurrent();
     const int cur_air = cur >= 0 ? (cur & 1) : -1;
@@ -937,6 +1344,15 @@ void BurstLimitTrainingTick(rex::memory::Memory* memory) {
       StoreF(memory, f0 + kFighterPos + k * 4, b);
       StoreF(memory, f1 + kFighterPos + k * 4, a);
     }
+    // The facing: the yaw (s16 angle sign-extended, 0x4001 = facing +x, 0xC001 = -x) at +0x458 and its copy at
+    // +0x45C (measured 2026-12-01: a turn animates both; the rotation matrices at +0x10 / +0x50 are rebuilt
+    // from them). Swapped with the positions, each fighter faces the other at once (before, both faced away
+    // until their first input).
+    for (uint32_t o : {kFighterYaw, kFighterYaw + 4}) {
+      const uint32_t a = Load<uint32_t>(memory, f0 + o), b = Load<uint32_t>(memory, f1 + o);
+      Store<uint32_t>(memory, f0 + o, b);
+      Store<uint32_t>(memory, f1 + o, a);
+    }
     REXLOG_INFO("[Training] sides swapped");
   }
 
@@ -972,8 +1388,27 @@ void BurstLimitTrainingTick(rex::memory::Memory* memory) {
       g_info[att].combo_hits = 0;  // the next hit starts a new combo
     }
   }
+  HitReversal(hit_contact[0], Actionable(s[1]) && !Actionable(g.prev_state[1]));
   UpdateMeasure(0, s[0], s[1], g.prev_state[0], g.prev_state[1], hit_contact[0], block_contact[0]);
   UpdateMeasure(1, s[1], s[0], g.prev_state[1], g.prev_state[0], hit_contact[1], block_contact[1]);
+  // A teleport action is set somewhere: the dummy goes into Aura Spark by itself whenever it is free and its Ki is
+  // full (a reset / new fight ends Aura Spark mode; otherwise the first teleport would only start it).
+  {
+    auto teleport = [](int choice) {
+      return choice == kChoiceAction + kActTeleport || choice == kChoiceAction + kActTeleportAttack;
+    };
+    const int mv = g_set.opp_move.load();
+    const bool wanted = (g_set.opp_action.load() == kOppRepeat && (mv == kActTeleport || mv == kActTeleportAttack)) ||
+                        teleport(g_set.wake_slot.load()) || teleport(g_set.block_slot.load()) ||
+                        teleport(g_set.hit_slot.load());
+    if (wanted && !g_play.active && g_rec_state.load() == int(RecState::kIdle) && Actionable(s[1]) &&
+        Actionable(g.prev_state[1]) && Load<uint32_t>(memory, f1 + kFighterAuraMode) == 0 &&
+        Load<int16_t>(memory, f1 + kFighterKi) >= Load<int16_t>(memory, f1 + kFighterKiMax) &&
+        g.tick - g.aura_prep_tick > 120 && REXCVAR_GET(training_test_action).empty()) {
+      g.aura_prep_tick = g.tick;
+      StartAction(kActAuraSpark, "teleport needs Aura Spark");
+    }
+  }
   Reversals(s[1], g.prev_state[1]);
   UpdateBehavior(memory, s[1]);
   DummyPadForTick(memory, host);
@@ -993,10 +1428,12 @@ void BurstLimitTrainingTick(rex::memory::Memory* memory) {
     g_distance = std::sqrt(d2);
     g_info_valid = true;
   }
-  if (REXCVAR_GET(training_probe) && (s[0] != g.prev_state[0] || s[1] != g.prev_state[1] ||
+  if (REXCVAR_GET(training_probe) && (g_play.active || s[0] != g.prev_state[0] || s[1] != g.prev_state[1] ||
                                       act[0] != g.prev_action[0] || act[1] != g.prev_action[1])) {
-    REXLOG_INFO("[TrainProbe] tick {} P1 state {} action {} hp {} | P2 state {} action {} hp {}", g.tick, s[0],
-                act[0], Load<uint16_t>(memory, f0 + kFighterHp), s[1], act[1], Load<uint16_t>(memory, f1 + kFighterHp));
+    REXLOG_INFO("[TrainProbe] tick {} P1 state {} action {} hp {} x {:.1f} z {:.1f} | P2 state {} action {} hp {} ki {} x {:.1f} z {:.1f}",
+                g.tick, s[0], act[0], Load<uint16_t>(memory, f0 + kFighterHp), LoadF(memory, f0 + kFighterPos),
+                LoadF(memory, f0 + kFighterPos + 8), s[1], act[1], Load<uint16_t>(memory, f1 + kFighterHp),
+                Load<int16_t>(memory, f1 + kFighterKi), LoadF(memory, f1 + kFighterPos), LoadF(memory, f1 + kFighterPos + 8));
   }
   for (int p = 0; p < 2; ++p) {
     g.prev_state[p] = s[p];
@@ -1065,7 +1502,7 @@ void DummyPadForTick(rex::memory::Memory* memory, const Pad& host) {
       drive = true;
       {
         std::lock_guard<std::mutex> lock(g_rec_mutex);
-        const auto& words = g_recs[size_t(g_play.slot)];
+        const auto& words = g_play.slot == kActionSlot ? g_action_words : g_recs[size_t(g_play.slot)];
         if (g_play.index < words.size()) word = words[g_play.index];
       }
       ++g_play.index;
@@ -1077,15 +1514,22 @@ void DummyPadForTick(rex::memory::Memory* memory, const Pad& host) {
           StopPlayback("end");
         }
       }
-    } else if (g_set.opp_action.load() == kOppJump) {
+    } else if (g_set.opp_action.load() == kOppRepeat) {
+      // Repeat Action: the chosen action about every 1.5 s (the dummy stands between).
       drive = true;
-      word = (g.tick % 50) < 8 ? 0x2002002000000000ull : 0;  // up = jump
+      if (g.tick % 90 == 0) StartAction(g_set.opp_move.load(), "repeat");
     }
   }
   const bool human = drive;
   if (human != g_human) {
     g_human = human;
     SetDummyType(memory, human ? kTypeHuman : kTypeCpu);
+  } else if (human) {
+    // The game's reset (Back + A) puts the request's player type back to 3: keep it at 1 while driven.
+    const uint32_t request = Load<uint32_t>(memory, kRequestPointer);
+    if (request && Readable(memory, request + 0x58, 4) && Load<uint32_t>(memory, request + 0x58) != kTypeHuman) {
+      Store<uint32_t>(memory, request + 0x58, kTypeHuman);
+    }
   }
   g_dummy_word.store(word);
   g_dummy_override.store(drive);
@@ -1114,7 +1558,12 @@ void BurstLimitTrainingInput(rex::memory::Memory* memory, uint32_t input) {
     const uint64_t word = Load<uint64_t>(memory, input + 64);
     const bool back = (uint16_t(HostPad().buttons) & kPadBack) != 0;
     if (control) {
-      g_p1_word.store(back ? 0 : word);  // a shortcut's buttons aren't the dummy's
+      // A shortcut's buttons aren't the dummy's. The words are facing-relative (the input task builds the
+      // horizontal bits from the stick / D-pad as seen by the fighter that reads them): player 1's "right" is
+      // the dummy's "back", so the horizontal bits are mirrored - pressing toward the opponent on screen moves
+      // the dummy toward player 1, like Tekken / SF6. Recordings keep the dummy's own (mirrored) words, so they
+      // stay forward / back whatever side the dummy is on later.
+      g_p1_word.store(back ? 0 : MirrorHorizontal(word));
     }
     // The dummy under control, or Back held now (the shortcuts): player 1 stands still.
     if (control || back) {
@@ -1127,6 +1576,13 @@ void BurstLimitTrainingInput(rex::memory::Memory* memory, uint32_t input) {
 void BurstLimitTrainingCommand(rex::memory::Memory* memory, uint32_t fighter, int32_t player, uint32_t word) {
   (void)fighter;
   if (g.active && player == 1 && g_dummy_override.load()) {
+    if (REXCVAR_GET(training_probe)) {
+      static int64_t last = 0;
+      if (g.tick - last > 120) {
+        last = g.tick;
+        REXLOG_INFO("[TrainProbe] dummy command step tick {} word {:016X}", g.tick, g_dummy_word.load());
+      }
+    }
     Store<uint64_t>(memory, word, g_dummy_word.load());
   }
 }
@@ -1145,6 +1601,15 @@ void BurstLimitTrainingDummyDispatch(PPCCRRegister& cr6, PPCRegister& r31) {
 // the pause menu stayed on screen over a running fight and Back no longer opened the panel).
 extern "C" REX_FUNC(sub_821DA1B8) {
   __imp__sub_821DA1B8(ctx, base);
+  if (ctx.r3.s32 == kPauseChoicePlus) {
+    // The Training+ entry. The menu has closed itself on the pick (holding the pause with no menu left the
+    // game stuck), so the game gets Continue and the panel opens the way Back does in the fight: the pause
+    // menu comes up again (a Start press) with the panel over it.
+    REXLOG_INFO("[Training] pause menu: Training+ picked");
+    g_plus_reopen.store(true);
+    ctx.r3.s64 = 0;
+    return;
+  }
   const int forced = g_force_choice.load();
   if (forced == -100) {
     return;
@@ -1168,6 +1633,78 @@ extern "C" REX_FUNC(sub_821DA1B8) {
       REXLOG_INFO("[Training] pause choice {} given", forced);
     }
   }
+}
+
+// ---------------------------------------------------------------- pause menu entry
+// The pause menu (object 0x8423ED00, opened by sub_821DD248) shows the menu definition at +8: {items, title
+// text, count, ...}, items of 16 bytes {text index, sub menu / confirm (-1 none), choice, help index}; the
+// texts are table 2 of sub_82141F20. Training's definition (0x826C6A74, 6 items) is replaced by a copy with
+// a "Training+" item after Training Settings (choice kPauseChoicePlus, its texts kPauseText / kPauseHelp,
+// answered by the sub_82141F20 wrapper); picking it opens the panel.
+namespace {
+constexpr uint32_t kPauseMenu = 0x8423ED00;
+constexpr uint32_t kTrainingPauseDef = 0x826C6A74;
+uint32_t g_pause_def = 0;  // guest copy (game thread)
+uint32_t g_pause_text = 0, g_pause_help = 0;
+
+uint32_t GuestUtf16(rex::memory::Memory* m, const char* text) {
+  const uint32_t n = uint32_t(std::strlen(text));
+  const uint32_t a = m->SystemHeapAlloc((n + 1) * 2);
+  if (!a) return 0;
+  for (uint32_t i = 0; i <= n; ++i) Store<uint16_t>(m, a + i * 2, uint16_t(uint8_t(text[i])));
+  return a;
+}
+
+uint32_t PlusPauseDef(rex::memory::Memory* m) {
+  if (g_pause_def) return g_pause_def;
+  const uint32_t items = Load<uint32_t>(m, kTrainingPauseDef);
+  const uint32_t count = Load<uint32_t>(m, kTrainingPauseDef + 8);
+  if (count != 6 || !items) return 0;
+  const uint32_t def = m->SystemHeapAlloc(32 + 7 * 16);
+  if (!def) return 0;
+  const uint32_t copy = def + 32;
+  for (uint32_t k = 0; k < 20; k += 4) Store<uint32_t>(m, def + k, Load<uint32_t>(m, kTrainingPauseDef + k));
+  uint32_t out = 0;
+  for (uint32_t i = 0; i < 6; ++i) {
+    for (uint32_t k = 0; k < 16; k += 4) Store<uint32_t>(m, copy + out * 16 + k, Load<uint32_t>(m, items + i * 16 + k));
+    ++out;
+    if (i == 0) {  // after Training Settings
+      Store<uint32_t>(m, copy + out * 16 + 0, kPauseText);
+      Store<uint32_t>(m, copy + out * 16 + 4, 0xFFFFFFFFu);
+      Store<uint32_t>(m, copy + out * 16 + 8, uint32_t(kPauseChoicePlus));
+      Store<uint32_t>(m, copy + out * 16 + 12, kPauseHelp);
+      ++out;
+    }
+  }
+  Store<uint32_t>(m, def + 0, copy);
+  Store<uint32_t>(m, def + 8, 7);
+  g_pause_text = GuestUtf16(m, "Training+");
+  g_pause_help = GuestUtf16(m, "Recording, playback, dummy actions, frame data and more.");
+  g_pause_def = def;
+  REXLOG_INFO("[Training] pause menu entry: definition {:08X}", def);
+  return def;
+}
+}  // namespace
+
+extern "C" REX_FUNC(sub_821DD248) {
+  __imp__sub_821DD248(ctx, base);
+  auto* m = Mem();
+  if (!m || !REXCVAR_GET(training_pause_item) || !InTraining(m)) return;
+  if (Load<uint32_t>(m, kPauseMenu + 8) == kTrainingPauseDef) {
+    if (const uint32_t def = PlusPauseDef(m)) Store<uint32_t>(m, kPauseMenu + 8, def);
+  }
+}
+
+extern "C" REX_FUNC(sub_82141F20) {
+  const uint32_t table = ctx.r3.u32 & 0xFF, index = ctx.r4.u32;
+  if (table == 2 && (index == kPauseText || index == kPauseHelp)) {
+    const uint32_t t = index == kPauseText ? g_pause_text : g_pause_help;
+    if (t) {
+      ctx.r3.u64 = t;
+      return;
+    }
+  }
+  __imp__sub_82141F20(ctx, base);
 }
 
 // Leaving the fight for the character select: a restart queues the fight again instead.
@@ -1206,6 +1743,7 @@ struct Row {
 
 std::string SlotName(int v) {
   if (v == 0) return "Off";
+  if (v >= kChoiceAction && v - kChoiceAction < ActionCount()) return Actions()[size_t(v - kChoiceAction)].name;
   if (v == kSlots + 1) return "Random Slot";
   const size_t n = RecordingLength(v - 1);
   return n ? fmt::format("Slot {} ({:.1f} s)", v, double(n) / 60.0) : fmt::format("Slot {} (empty)", v);
@@ -1373,28 +1911,44 @@ class TrainingPanel final : public rex::ui::ImGuiDialog {
       r.value = std::move(value);
       rows.push_back(std::move(r));
     };
-    static const char* kOpp[] = {"Game Setting", "Stand", "Jump", "CPU (Battle)", "Recording Playback"};
+    static const char* kOpp[] = {"Game Setting", "Stand", "Repeat Action", "CPU (Battle)", "Recording Playback"};
     static const char* kGuard[] = {"Game Setting", "No Guard", "Guard All", "After First Hit", "Random"};
     static const char* kGauge[] = {"Normal", "Infinite"};
     switch (cat) {
       case 0:
         choice("Opponent Actions", kOpp[g_set.opp_action.load()],
                "What the dummy does. Game Setting = the game's own CPU Settings (Training Settings > CPU "
-               "Settings). Recording Playback loops the playback slot.",
+               "Settings). Repeat Action = the action below about every 1.5 s. Recording Playback loops the "
+               "playback slot.",
                [](int d) { Cycle(g_set.opp_action, d, kOppCount); });
+        choice("Repeated Action", Actions()[size_t(std::clamp(g_set.opp_move.load(), 0, ActionCount() - 1))].name,
+               "The action for Repeat Action: Mega Crush, Heavy Smash, Aura Spark, side steps / side dashes, "
+               "dashes, Teleport (behind you, no attack) / Teleport + Attack. Teleports need Aura Spark: the dummy "
+               "enters it first when its Ki is full (Opponent Ki: Infinite keeps it on).",
+               [](int d) { Cycle(g_set.opp_move, d, ActionCount()); });
         choice("Neutral Guard", kGuard[g_set.guard.load()],
                "The dummy's guard. After First Hit = takes the first hit, guards the rest. Random picks again "
                "each time the dummy recovers.",
                [](int d) { Cycle(g_set.guard, d, kGuardCount); });
         choice("Wake Up Action", SlotName(g_set.wake_slot.load()),
-               "A recording the dummy plays on its first free frame after a knockdown (reversal).",
-               [](int d) { Cycle(g_set.wake_slot, d, kSlots + 2); });
+               "What the dummy does on its first free frame after a knockdown (reversal): a recording or a "
+               "built-in action.",
+               [](int d) { Cycle(g_set.wake_slot, d, ChoiceCount()); });
         choice("Action After Block", SlotName(g_set.block_slot.load()),
-               "A recording the dummy plays on its first free frame after blocking.",
-               [](int d) { Cycle(g_set.block_slot, d, kSlots + 2); });
+               "What the dummy does on its first free frame after blocking: a recording or a built-in action.",
+               [](int d) { Cycle(g_set.block_slot, d, ChoiceCount()); });
         choice("Action After Hit", SlotName(g_set.hit_slot.load()),
-               "A recording the dummy plays on its first free frame after being hit.",
-               [](int d) { Cycle(g_set.hit_slot, d, kSlots + 2); });
+               "What the dummy does after being hit: a recording or a built-in action. When: After Hit Timing.",
+               [](int d) { Cycle(g_set.hit_slot, d, ChoiceCount()); });
+        {
+          static const char* kHitN[] = {"On Recovery", "1st Hit", "2nd Hit", "3rd Hit", "4th Hit", "5th Hit",
+                                        "Random 1-5"};
+          choice("After Hit Timing", kHitN[std::clamp(g_set.hit_n.load(), 0, 6)],
+                 "On Recovery = the first free frame after the combo. Nth Hit = right on that hit of your combo, "
+                 "while the dummy is still hit (train against Mega Crush and other combo breakers); only what the "
+                 "game lets a hit fighter do comes out - Mega Crush needs the dummy's Ki (Opponent Ki: Infinite).",
+                 [](int d) { Cycle(g_set.hit_n, d, 7); });
+        }
         choice("Player Health", kGauge[g_set.hp[0].load()], "Infinite keeps your health full.",
                [](int d) { Cycle(g_set.hp[0], d, kGaugeCount); });
         choice("Opponent Health", kGauge[g_set.hp[1].load()],
@@ -1404,6 +1958,13 @@ class TrainingPanel final : public rex::ui::ImGuiDialog {
                [](int d) { Cycle(g_set.ki[0], d, kGaugeCount); });
         choice("Opponent Ki", kGauge[g_set.ki[1].load()], "Infinite keeps the dummy's Ki gauge full.",
                [](int d) { Cycle(g_set.ki[1], d, kGaugeCount); });
+        choice("Player Stun Gauge", g_set.stun[0].load() ? "Never Stun" : "Normal",
+               "The gray gauge above your health bar. Never Stun keeps it empty: you never get stunned (dizzy).",
+               [](int d) { Cycle(g_set.stun[0], d, 2); });
+        choice("Opponent Stun Gauge", g_set.stun[1].load() ? "Never Stun" : "Normal",
+               "The gray gauge above the dummy's health bar fills with your hits; full = the dummy is stunned. "
+               "Never Stun keeps it empty, so long combos never stun the dummy.",
+               [](int d) { Cycle(g_set.stun[1], d, 2); });
         break;
       case 1: {
         for (int p = 0; p < 2; ++p) {
@@ -1481,11 +2042,17 @@ class TrainingPanel final : public rex::ui::ImGuiDialog {
                "Panels with damage, combo damage, startup and frame advantage, measured live in the fight.",
                [](int d) { Cycle(g_set.info, d, 4); });
         choice("Frame Info", g_set.frames.load() ? "Show" : "Hide",
-               "Startup and frame advantage (+ green, - yellow, punishable red). Frames = game ticks (60/s); "
-               "cancels, guard breaks and Aura Spark can make a reading unclear.",
+               "Startup, frame advantage (+ green, - yellow, punishable red) and Defense: the fighter's own "
+               "frames back after Guard / Hit / Evade / Aura Guard (+ = it acts first). ~ = approximate (an evade, "
+               "Aura Guard, or the last hit of a string). Frames = game ticks (60/s).",
                [](int d) { Cycle(g_set.frames, d, 2); });
         choice("Recording Status", g_set.hud.load() ? "Show" : "Hide", "The REC / PLAY line at the top.",
                [](int d) { Cycle(g_set.hud, d, 2); });
+        choice("Online Rooms", g_set.online_watch.load() ? "Watch" : "Off",
+               "Train while you wait for an online match: Watch shows the open Player Match rooms of this version "
+               "at the top (read from the online lobby every 10 s) and tells you when one opens. Join it from "
+               "Pause > Main Menu > Online > Player Match.",
+               [](int d) { Cycle(g_set.online_watch, d, 2); });
         text("Command History", "Training Settings > Display");
         text("Damage Numbers", "Training Settings > Damage");
         break;
@@ -1506,10 +2073,14 @@ class TrainingPanel final : public rex::ui::ImGuiDialog {
           g_set.wake_slot = 0;
           g_set.block_slot = 0;
           g_set.hit_slot = 0;
+          g_set.hit_n = 0;
+          g_set.opp_move = 0;
           g_set.hp[0] = kGaugeNormal;
           g_set.hp[1] = kGaugeNormal;
           g_set.ki[0] = kGaugeNormal;
           g_set.ki[1] = kGaugeNormal;
+          g_set.stun[0] = 0;
+          g_set.stun[1] = 0;
           g_set.play_slot = 0;
           g_set.play_loop = 0;
           g_set.swapped = 0;
@@ -1517,6 +2088,7 @@ class TrainingPanel final : public rex::ui::ImGuiDialog {
           g_set.info = 3;
           g_set.frames = 1;
           g_set.hud = 1;
+          g_set.online_watch = 0;
           SaveSettingsFile();
         });
         break;
@@ -1712,7 +2284,33 @@ class TrainingPanel final : public rex::ui::ImGuiDialog {
     Text(dl, x, y0 + 4, 26, b, kWhite);
   }
 
+  void DrawOnline(ImDrawList* dl) {
+    if (!g_set.online_watch.load()) return;
+    OnlineWatch w;
+    {
+      std::lock_guard<std::mutex> lock(g_online_mutex);
+      w = g_online;
+    }
+    std::string line;
+    ImU32 color = kDim;
+    if (!w.valid) {
+      line = w.error ? "ONLINE  lobby not reachable" : "ONLINE  checking...";
+    } else if (w.open == 0) {
+      line = fmt::format("ONLINE  no open room   ({} on this version)", w.online);
+    } else {
+      line = fmt::format("ONLINE  {} open room{}: ", w.open, w.open == 1 ? "" : "s");
+      for (size_t i = 0; i < w.hosts.size() && i < 3; ++i) line += (i ? ", " : "") + w.hosts[i];
+      if (w.hosts.size() > 3) line += ", ...";
+      color = kGreen;
+    }
+    const float tw = TextWidth(18, line);
+    const float x = 640 - tw * 0.5f;
+    Quad(dl, x - 12, 182, x + tw + 12, 206, IM_COL32(0, 0, 0, 150), IM_COL32(0, 0, 0, 150));
+    Text(dl, x, 184, 18, line, color);
+  }
+
   void DrawHud(ImDrawList* dl) {
+    DrawOnline(dl);
     std::string status;
     ImU32 color = kWhite;
     const RecState st = RecState(g_rec_state.load());
@@ -1723,6 +2321,9 @@ class TrainingPanel final : public rex::ui::ImGuiDialog {
       } else if (st == RecState::kRecording) {
         status = fmt::format("REC  slot {}   {:.1f} s   (Back + X: save)", g_set.slot.load(), g_rec_ticks.load() / 60.0);
         color = kRed;
+      } else if (g_play_action_shown.load() >= 0 && g_play_action_shown.load() < ActionCount()) {
+        status = fmt::format("ACTION  {}", Actions()[size_t(g_play_action_shown.load())].name);
+        color = kGreen;
       } else if (g_play_slot_shown.load() >= 0) {
         status = fmt::format("PLAY  slot {}   {:.1f} / {:.1f} s", g_play_slot_shown.load() + 1,
                              g_play_tick_shown.load() / 60.0, g_play_len_shown.load() / 60.0);
@@ -1781,6 +2382,14 @@ class TrainingPanel final : public rex::ui::ImGuiDialog {
         c = a > 0 ? kGreen : (a <= -kPunish ? kRed : (a < 0 ? kYellow : kWhite));
       }
       lines.push_back({"Frame Advantage", adv, c});
+      std::string def = "---";
+      ImU32 dc = kWhite;
+      if (me.def_context) {
+        def = fmt::format("{} {:+d}{}", me.def_context, me.def_advantage, me.def_approx ? " ~" : "");
+        dc = me.def_advantage > 0 ? kGreen : (me.def_advantage < 0 ? kYellow : kWhite);
+      }
+      lines.push_back({"Defense", def, dc});
+      lines.push_back({"Hit Property", me.props.empty() ? "---" : me.props, kWhite});
     }
     lines.push_back({"Status", StatusName(me.state, me.air), kWhite});
     lines.push_back({"Distance", fmt::format("{:.1f}", dist / 10.0f), kWhite});
@@ -1791,7 +2400,10 @@ class TrainingPanel final : public rex::ui::ImGuiDialog {
     float y = y0 + 6;
     for (const Line& l : lines) {
       Text(dl, x + 10, y, 18, l.label, IM_COL32(215, 215, 225, 255));
-      Text(dl, x + w - 10 - TextWidth(18, l.value), y, 18, l.value, l.color);
+      // A long value (hit properties of a string) is drawn smaller so it never runs into its label.
+      const float room = w - 30 - TextWidth(18, l.label);
+      const float size = TextWidth(18, l.value) > room ? 14.0f : 18.0f;
+      Text(dl, x + w - 10 - TextWidth(size, l.value), y + (18 - size) * 0.5f, size, l.value, l.color);
       y += lh;
     }
   }
@@ -1818,15 +2430,29 @@ class TrainingPanel final : public rex::ui::ImGuiDialog {
 };
 
 void PanelCommand(std::string_view) { g_open_panel.store(true); }
+void SetCommand(std::string_view args) { ApplySettingLine(std::string(args)); }
+void DoCommand(std::string_view args) {
+  if (args == "reset") g_req_reset.store(true);
+  else if (args == "restart") g_req_restart.store(true);
+}
 
 }  // namespace
 
 REXCVAR_DEFINE_COMMAND_ARGS(training_panel, PanelCommand, "Debug", "Training+: open the panel (test)");
+REXCVAR_DEFINE_COMMAND_ARGS(training_set, SetCommand, "Debug", "Training+ test: key=value (a settings.txt line)");
+REXCVAR_DEFINE_COMMAND_ARGS(training_do, DoCommand, "Debug", "Training+ test: reset / restart (Back + A / Restart With Forms)");
 
 std::unique_ptr<rex::ui::ImGuiDialog> BurstLimitCreateTrainingPanel(
     rex::ui::ImGuiDrawer* drawer, rex::ui::ImmediateDrawer* immediate,
     std::function<void(std::function<void()>)> defer) {
   return std::make_unique<TrainingPanel>(drawer, immediate, std::move(defer));
+}
+
+// A Training fight is on (past FIGHT!) - burstlimit_rb2.cpp's offline frozen-screen dump only fires then (not in
+// loading screens, where the render loop legitimately stops swapping).
+bool BurstLimitTrainingInFight() {
+  auto* m = Mem();
+  return g_online_active.load() && m && Load<uint32_t>(m, kPhase) >= 2;
 }
 
 void BurstLimitTrainingSetup(const std::filesystem::path& user_data_root) {
@@ -1836,4 +2462,5 @@ void BurstLimitTrainingSetup(const std::filesystem::path& user_data_root) {
   int n = 0;
   for (int s = 0; s < kSlots; ++s) n += RecordingLength(s) ? 1 : 0;
   REXLOG_INFO("[Training] Training+ data: {} ({} recordings)", g_dir.string(), n);
+  if (!g_online_thread.exchange(true)) std::thread(OnlineWatchThread).detach();
 }

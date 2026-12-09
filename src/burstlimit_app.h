@@ -18,6 +18,7 @@
 #include <rex/ui/overlay/quick_menu.h>
 
 #include "burstlimit_menuart.h"
+#include "burstlimit_texpack.h"
 
 // burstlimit_patches.cpp
 void BurstLimitApplyPostEffectSettings();
@@ -651,6 +652,49 @@ class BurstlimitApp : public rex::ReXApp {
         "first time they show up. Applies after a restart."));
     preload.shown_if_cvar = "texture_replace_enabled";
     preload.shown_if_values = {"true"};
+    // Download HD Texture Pack: only when texture_pack_url says where from.
+    if (BurstLimitTexPackConfigured()) {
+      Item& pack_download = graphics.items.emplace_back();
+      pack_download.kind = Item::Kind::kAction;
+      pack_download.label = "Download HD Texture Pack";
+      pack_download.action_label = "Download";
+      pack_download.help =
+          "Downloads the HD texture pack into textures\\replace, checks it and prepares it for "
+          "fast loading (one time). You can keep playing meanwhile; restart the game to see it.";
+      pack_download.action = [](const std::string&) {
+        BurstLimitTexPackStart([] { rex::ReXApp::SaveConfigCommand(); });
+      };
+      Item& pack_page = graphics.items.emplace_back();
+      pack_page.kind = Item::Kind::kAction;
+      pack_page.label = "HD Texture Pack link";
+      pack_page.action_label = "Open in browser";
+      pack_page.help =
+          "Opens the pack's download page in your browser (if the download here fails, e.g. "
+          "Google Drive's daily limit). Extract the archive's replace folder into the game's "
+          "textures folder (textures\\replace), then turn Texture pack on.";
+      pack_page.action = [](const std::string&) { BurstLimitTexPackOpenPage(); };
+    }
+    // The pack's download / fast copy, while there's something to tell.
+    graphics.status = []() -> rex::ui::QuickMenuStatus {
+      const BurstLimitTexPackStatus pack = BurstLimitTexPackGetStatus();
+      using State = BurstLimitTexPackStatus::State;
+      switch (pack.state) {
+        case State::kError:
+          return {pack.text + ": " + pack.error, true};
+        case State::kDone:
+          return {"HD Texture Pack ready - restart the game to use it." +
+                      (pack.credit.empty() ? std::string() : "  Credit: " + pack.credit),
+                  false};
+        case State::kChecking:
+        case State::kDownloading:
+        case State::kVerifying:
+        case State::kExtracting:
+        case State::kPreparing:
+          return {pack.text, false};
+        default:
+          return {};
+      }
+    };
 
     rex::ui::QuickMenuSection& effects = menu.sections.emplace_back();
     effects.title = "EFFECTS";
