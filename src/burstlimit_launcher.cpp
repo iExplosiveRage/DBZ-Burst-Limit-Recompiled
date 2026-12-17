@@ -556,7 +556,8 @@ class StartScreen final : public rex::ui::ImGuiDialog {
  private:
   enum class Page { kMain, kMods };
   enum class Action {
-    kPlay, kPlayNoShow, kUpdate, kTexPack, kTexPackPage, kMods, kSettings, kQuit, kMod, kModsFolder, kBack
+    kPlay, kPlayNoShow, kUpdate, kTexPack, kTexPackPage, kTexPackCredit, kMods, kSettings, kQuit,
+    kMod, kModsFolder, kBack
   };
 
   struct Row {
@@ -616,6 +617,11 @@ class StartScreen final : public rex::ui::ImGuiDialog {
     if (pack.state == PackState::kError) {
       rows.push_back({Action::kTexPackPage, "Open the pack link in your browser", "", kGreen});
     }
+    // The pack's author: their page, with the download (before it, during it and after it).
+    const bool pack_shown = pack.state != PackState::kOff && pack.state != PackState::kInstalled;
+    if (pack_shown && !pack.credit_link.empty()) {
+      rows.push_back({Action::kTexPackCredit, "Open the pack author's page"});
+    }
     main_mods_row_ = int(rows.size());
     rows.push_back({Action::kMods, "Mods"});
     rows.push_back({Action::kSettings, "Settings"});
@@ -633,9 +639,8 @@ class StartScreen final : public rex::ui::ImGuiDialog {
                        "loading.",
                        kMuted});
     }
-    if ((pack.state == PackState::kDone || pack.state == PackState::kPreparing) &&
-        !pack.credit.empty()) {
-      lines.push_back({"HD Texture Pack credit: " + pack.credit, kMuted});
+    if (pack_shown && !pack.credit.empty()) {
+      lines.push_back({BurstLimitTexPackCreditLine(pack), kMuted});
     }
     if (update.state == UpdateInfo::State::kError && !update.error.empty()) {
       lines.push_back({"Update: " + update.error, kRed});
@@ -762,6 +767,10 @@ class StartScreen final : public rex::ui::ImGuiDialog {
       case Action::kTexPackPage:
         BurstLimitPlayMenuSound(1);
         BurstLimitTexPackOpenPage();
+        break;
+      case Action::kTexPackCredit:
+        BurstLimitPlayMenuSound(1);
+        BurstLimitTexPackOpenCreditLink();
         break;
       case Action::kMods:
         if (updating) {
@@ -1024,6 +1033,11 @@ class StartScreen final : public rex::ui::ImGuiDialog {
     }
   }
 
+  // " Pack by <credit>." after a pack row's description (the band's credit line has the link).
+  static std::string Credit(const BurstLimitTexPackStatus& pack) {
+    return pack.credit.empty() ? std::string() : " Pack by " + pack.credit + ".";
+  }
+
   std::string HelpOf(const Row& row, const UpdateInfo& update) const {
     switch (row.action) {
       case Action::kPlay:
@@ -1048,16 +1062,19 @@ class StartScreen final : public rex::ui::ImGuiDialog {
                    pack.error.substr(1) + ". Press to try again.";
           case PackState::kAvailable:
             return "Download the HD texture pack into textures/replace, check it and prepare it "
-                   "for fast loading.";
+                   "for fast loading." + Credit(pack);
           case PackState::kPreparing:
-            return "Made once on this PC so the HD textures load fast. You can play meanwhile."
-                   + (pack.credit.empty() ? std::string() : " Credit: " + pack.credit);
+            return "Made once on this PC so the HD textures load fast. You can play meanwhile." +
+                   Credit(pack);
           case PackState::kDone:
-            return "The HD texture pack is in and on." +
-                   (pack.credit.empty() ? std::string() : " Credit: " + pack.credit);
+            return "The HD texture pack is in and on." + Credit(pack);
           default:
-            return "You can play meanwhile - it carries on in the background.";
+            return "You can play meanwhile - it carries on in the background." + Credit(pack);
         }
+      }
+      case Action::kTexPackCredit: {
+        const BurstLimitTexPackStatus pack = BurstLimitTexPackGetStatus();
+        return BurstLimitTexPackCreditLine(pack) + ". Opens the page in your browser.";
       }
       case Action::kTexPackPage:
         return "Download the .rar in your browser, extract its replace folder into the game's "
@@ -1218,7 +1235,17 @@ class StartScreen final : public rex::ui::ImGuiDialog {
       help_color = kRedText;
     }
     const float help_size = 30.0f;
-    const std::vector<std::string> help_lines = art_->Wrap(help_size * u, help, 1060.0f * u);
+    std::vector<std::string> help_lines = art_->Wrap(help_size * u, help, 1060.0f * u);
+    if (help_lines.size() > 2 && selected_ < count &&
+        rows[selected_].action == Action::kTexPack) {
+      // Too long with the credit: without it (the band's credit line below has it).
+      const std::string credit = Credit(BurstLimitTexPackGetStatus());
+      if (!credit.empty() && help.size() >= credit.size() &&
+          help.compare(help.size() - credit.size(), credit.size(), credit) == 0) {
+        help_lines = art_->Wrap(help_size * u, help.substr(0, help.size() - credit.size()),
+                                1060.0f * u);
+      }
+    }
     for (size_t i = 0; i < help_lines.size() && i < 2; ++i) {
       art_->Text(draw, f.at(104.0f, 534.0f + float(i) * 34.0f), help_size * u, help_lines[i],
                  help_color);
@@ -1243,6 +1270,21 @@ class StartScreen final : public rex::ui::ImGuiDialog {
     }
     float x = 1200.0f - total;
     const float mid = 654.0f;
+    // The HD Texture Pack's credit under the online line, with the pack row there (before the
+    // download, during it and after it), left of the prompts: smaller when it's too long.
+    if (page_ == Page::kMain) {
+      const BurstLimitTexPackStatus pack = BurstLimitTexPackGetStatus();
+      using PackState = BurstLimitTexPackStatus::State;
+      const std::string credit = BurstLimitTexPackCreditLine(pack);
+      if (pack.state != PackState::kOff && pack.state != PackState::kInstalled && !credit.empty()) {
+        const float room = x - 24.0f - 104.0f;
+        float size = 22.0f;
+        const float w = art_->Text(nullptr, ImVec2(), size * u, credit, 0) / u;
+        if (w > room) size = std::max(14.0f, size * room / w);
+        art_->Text(draw, f.at(104.0f, 646.0f - size * 0.5f), size * u, credit,
+                   IM_COL32(220, 206, 240, 255));
+      }
+    }
     art_->Icon(draw, BurstLimitMenuArt::kArrowUp, f.at(x, mid - arrow * 0.5f), arrow * u, kArrow);
     art_->Icon(draw, BurstLimitMenuArt::kArrowUp, f.at(x + arrow, mid - arrow * 0.5f), arrow * u,
                kArrow, 2);

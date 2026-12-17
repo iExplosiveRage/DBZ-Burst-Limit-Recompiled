@@ -654,13 +654,17 @@ class BurstlimitApp : public rex::ReXApp {
     preload.shown_if_values = {"true"};
     // Download HD Texture Pack: only when texture_pack_url says where from.
     if (BurstLimitTexPackConfigured()) {
+      // The pack's author, in its texts and with a link to their page.
+      const BurstLimitTexPackStatus pack_now = BurstLimitTexPackGetStatus();
+      const std::string pack_credit = BurstLimitTexPackCreditLine(pack_now);
       Item& pack_download = graphics.items.emplace_back();
       pack_download.kind = Item::Kind::kAction;
       pack_download.label = "Download HD Texture Pack";
       pack_download.action_label = "Download";
       pack_download.help =
           "Downloads the HD texture pack into textures\\replace, checks it and prepares it for "
-          "fast loading (one time). You can keep playing meanwhile; restart the game to see it.";
+          "fast loading (one time). You can keep playing meanwhile; restart the game to see it." +
+          (pack_credit.empty() ? std::string() : " " + pack_credit + ".");
       pack_download.action = [](const std::string&) {
         BurstLimitTexPackStart([] { rex::ReXApp::SaveConfigCommand(); });
       };
@@ -673,18 +677,27 @@ class BurstlimitApp : public rex::ReXApp {
           "Google Drive's daily limit). Extract the archive's replace folder into the game's "
           "textures folder (textures\\replace), then turn Texture pack on.";
       pack_page.action = [](const std::string&) { BurstLimitTexPackOpenPage(); };
+      if (!pack_now.credit_link.empty()) {
+        Item& pack_author = graphics.items.emplace_back();
+        pack_author.kind = Item::Kind::kAction;
+        pack_author.label = "HD Texture Pack author";
+        pack_author.action_label = "Open in browser";
+        pack_author.help = pack_credit + ". Opens " + pack_now.credit_link + " in your browser.";
+        pack_author.action = [](const std::string&) { BurstLimitTexPackOpenCreditLink(); };
+      }
     }
     // The pack's download / fast copy, while there's something to tell.
     graphics.status = []() -> rex::ui::QuickMenuStatus {
       const BurstLimitTexPackStatus pack = BurstLimitTexPackGetStatus();
       using State = BurstLimitTexPackStatus::State;
+      // Short (a longer status leaves the help below too small): the author's link is in the
+      // Download / author items' help.
+      const std::string by = pack.credit.empty() ? std::string() : " Pack by " + pack.credit + ".";
       switch (pack.state) {
         case State::kError:
           return {pack.text + ": " + pack.error, true};
         case State::kDone:
-          return {"HD Texture Pack ready - restart the game to use it." +
-                      (pack.credit.empty() ? std::string() : "  Credit: " + pack.credit),
-                  false};
+          return {"HD Texture Pack ready - restart the game to use it." + by, false};
         case State::kChecking:
         case State::kDownloading:
         case State::kVerifying:

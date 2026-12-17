@@ -284,6 +284,7 @@ Playback g_play;  // game thread
 std::vector<uint64_t> g_action_words;  // game thread: the action being played (slot kActionSlot)
 std::atomic<int> g_play_action_shown{-1};
 std::atomic<int> g_play_slot_shown{-1};
+std::atomic<bool> g_play_random_shown{false};  // the slot playing was picked by Playback Slot: Random
 std::atomic<int> g_play_tick_shown{0};
 std::atomic<int> g_play_len_shown{0};
 
@@ -293,6 +294,7 @@ std::atomic<bool> g_req_play{false};
 std::atomic<bool> g_req_reset{false};
 std::atomic<bool> g_req_restart{false};
 std::atomic<bool> g_req_save{false};
+std::atomic<bool> g_req_save_settings{false};  // settings.txt only (a slot picked with Back + LB / RB)
 std::atomic<bool> g_open_panel{false};
 std::atomic<bool> g_plus_reopen{false};  // the pause menu's Training+ entry was picked
 std::atomic<bool> g_panel_open{false};
@@ -721,17 +723,21 @@ void StartAction(int action, const char* why) {
   REXLOG_INFO("[Training] action {} ({})", Actions()[size_t(action)].name, why);
 }
 
-void StartPlayback(int slot, bool loop, const char* why) {
-  const size_t length = RecordingLength(slot);
+void StartPlayback(int slot, bool loop, const char* why, bool random = false) {
+  const size_t length = slot >= 0 ? RecordingLength(slot) : 0;
   if (slot < 0 || !length) {
-    Notice("The recording slot is empty");
+    Notice(slot < 0 ? std::string("Every recording slot is empty")
+                    : fmt::format("Slot {} is empty - Back + X records it", slot + 1),
+           2500);
     return;
   }
   g_play = Playback{true, slot, 0, length, loop};
+  g_play_random_shown.store(random);
   g_play_slot_shown.store(slot);
   g_play_tick_shown.store(0);
   g_play_len_shown.store(int(length));
-  REXLOG_INFO("[Training] playback slot {} ({} ticks, {}, {})", slot + 1, length, loop ? "loop" : "once", why);
+  REXLOG_INFO("[Training] playback slot {} ({} ticks, {}, {}{})", slot + 1, length, loop ? "loop" : "once", why,
+              random ? ", Playback Slot: Random" : "");
 }
 
 void StopPlayback(const char* why) {
@@ -743,6 +749,16 @@ void StopPlayback(const char* why) {
   g_play_action_shown.store(-1);
 }
 
+// Play / Back + Y / Opponent Action: Playback. Random (Playback Slot) says which slot it picked, so a slot other than
+// the selected one never plays without a word (issue #39: Random was on, Back + LB / RB only changed the Recording
+// Slot, and Back + Y kept playing other slots).
+void StartSelectedPlayback(bool loop, const char* why) {
+  const bool random = g_set.play_slot.load() != 0;
+  const int slot = PlaybackSlot();
+  StartPlayback(slot, loop, why, random);
+  if (random && slot >= 0) Notice(fmt::format("Random slot: slot {} (Playback Slot: Random)", slot + 1), 2500);
+}
+
 // A reversal / playback choice (0 off, slots, random slot, actions).
 void StartChoice(int choice, const char* why) {
   if (choice >= kChoiceAction) {
@@ -750,7 +766,7 @@ void StartChoice(int choice, const char* why) {
     return;
   }
   const int slot = PickSlot(choice);
-  if (slot >= 0) StartPlayback(slot, false, why);
+  if (slot >= 0) StartPlayback(slot, false, why, choice == kSlots + 1);
 }
 
 void RecordButton() {
@@ -1060,6 +1076,7 @@ void BurstLimitTrainingTick(rex::memory::Memory* memory) {
     SaveRecording(g_set.slot.load() - 1);
     SaveSettingsFile();
   }
+  if (g_req_save_settings.exchange(false)) SaveSettingsFile();
   if (!InTraining(memory)) {
     if (g.active) {
       ClearOverrides();
@@ -1147,24 +1164,47 @@ void BurstLimitTrainingTick(rex::memory::Memory* memory) {
       if (g_play.active) {
         StopPlayback("Back + Y");
       } else {
-        StartPlayback(PlaybackSlot(), g_set.play_loop.load() != 0, "Back + Y");
+        StartSelectedPlayback(g_set.play_loop.load() != 0, "Back + Y");
       }
     }
     if (pressed & kPadA) g_req_reset.store(true);
     if (pressed & kPadB) {
+      const bool playing = g_play.active;
       CancelRecording();
       StopPlayback("Back + B");
+      if (playing) Notice("Playback stopped", 1500);
     }
     if (pressed & (kPadLB | kPadRB)) {
+      // Back + LB / RB picks THE slot: Record writes it and Play / Back + Y play it. A pick turns Playback Slot:
+      // Random off (issue #39), and a slot playing now switches to the new one at once.
       int s = g_set.slot.load() + ((pressed & kPadRB) ? 1 : -1);
       s = (s + kSlots - 1) % kSlots + 1;
       g_set.slot.store(s);
+      const bool was_random = g_set.play_slot.exchange(0) != 0;
       const size_t n = RecordingLength(s - 1);
-      Notice(n ? fmt::format("Slot {} ({:.1f} s)", s, double(n) / 60.0) : fmt::format("Slot {} (empty)", s));
+      std::string msg = n ? fmt::format("Slot {} ({:.1f} s)", s, double(n) / 60.0) : fmt::format("Slot {} (empty)", s);
+      if (g_play.active && g_play.slot != kActionSlot && RecState(g_rec_state.load()) == RecState::kIdle) {
+        if (n) {
+          StartPlayback(s - 1, g_play.loop, "Back + LB / RB");
+          msg += " - playing";
+        } else {
+          StopPlayback("Back + LB / RB, empty slot");
+          msg += " - playback stopped";
+        }
+      } else if (RecState(g_rec_state.load()) == RecState::kIdle) {
+        msg += n ? " - Back + Y plays it" : " - Back + X records it";
+      }
+      // (kept on the next picks for a moment: RB then LB back to the same slot still shows it)
+      static int64_t random_off_ms = -100000;
+      if (was_random) random_off_ms = int64_t(NowMs());
+      if (int64_t(NowMs()) - random_off_ms < 3000) msg += "   (Playback Slot: Random off)";
+      REXLOG_INFO("[Training] slot {} selected (Back + LB / RB){}", s, was_random ? ", Playback Slot Random -> off" : "");
+      Notice(msg, 2500);
+      g_req_save_settings.store(true);
     }
   }
   if (g_req_record.exchange(false)) RecordButton();
-  if (g_req_play.exchange(false)) StartPlayback(PlaybackSlot(), g_set.play_loop.load() != 0, "panel");
+  if (g_req_play.exchange(false)) StartSelectedPlayback(g_set.play_loop.load() != 0, "panel");
   // A restart in the middle of a stage transition (Reset Location Ground / Sky on its way, or any stage cinematic in
   // the fight) waits for it to end first (user report 2026-12-08: Restart With Forms picked while the Ground reset's
   // transition was still running - the restarted Plains fight showed only the sky). Paused in the menu: Continue,
@@ -1496,7 +1536,7 @@ void DummyPadForTick(rex::memory::Memory* memory, const Pad& host) {
     }
   } else {
     if (!g_play.active && g_set.opp_action.load() == kOppPlayback) {
-      StartPlayback(PlaybackSlot(), true, "opponent action");
+      StartPlayback(PlaybackSlot(), true, "opponent action", g_set.play_slot.load() != 0);
     }
     if (g_play.active) {
       drive = true;
@@ -2003,7 +2043,9 @@ class TrainingPanel final : public rex::ui::ImGuiDialog {
           Resume();
         });
         choice("Playback Slot", g_set.play_slot.load() ? "Random (filled slots)" : "Recording Slot",
-               "Which slot Play and Back + Y use.", [](int d) { Cycle(g_set.play_slot, d, 2); });
+               "Which slot Play and Back + Y use: the Recording Slot above, or a random filled slot each time. "
+               "Back + LB / RB in the fight picks a slot and turns Random off.",
+               [](int d) { Cycle(g_set.play_slot, d, 2); });
         choice("Playback Repeat", g_set.play_loop.load() ? "Loop" : "Once", "Play once or over and over.",
                [](int d) { Cycle(g_set.play_loop, d, 2); });
         action("Clear Slot", "Deletes the recording in this slot.", []() {
@@ -2064,7 +2106,7 @@ class TrainingPanel final : public rex::ui::ImGuiDialog {
         text("Back + Y", "Play / Stop");
         text("Back + A", "Reset Position");
         text("Back + B", "Cancel");
-        text("Back + LB / RB", "Recording slot");
+        text("Back + LB / RB", "Slot (record + play)");
         break;
       case 6:
         action("Restore All Defaults", "Every Training+ option back to its default (recordings are kept).", []() {
@@ -2325,8 +2367,9 @@ class TrainingPanel final : public rex::ui::ImGuiDialog {
         status = fmt::format("ACTION  {}", Actions()[size_t(g_play_action_shown.load())].name);
         color = kGreen;
       } else if (g_play_slot_shown.load() >= 0) {
-        status = fmt::format("PLAY  slot {}   {:.1f} / {:.1f} s", g_play_slot_shown.load() + 1,
-                             g_play_tick_shown.load() / 60.0, g_play_len_shown.load() / 60.0);
+        status = fmt::format("PLAY  slot {}{}   {:.1f} / {:.1f} s", g_play_slot_shown.load() + 1,
+                             g_play_random_shown.load() ? " (random)" : "", g_play_tick_shown.load() / 60.0,
+                             g_play_len_shown.load() / 60.0);
         color = kGreen;
       }
     }

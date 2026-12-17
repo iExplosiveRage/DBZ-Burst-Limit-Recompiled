@@ -22,7 +22,8 @@ struct BurstLimitTexPackStatus {
   std::string text;      // one line: what is happening
   float fraction = -1;   // 0..1, or < 0 = unknown
   std::string error;
-  std::string credit;
+  std::string credit;       // the pack's author (texture_pack_credit or the catalog's)
+  std::string credit_link;  // their page (texture_pack_credit_link), empty = none
   bool busy = false;     // a download / install is running
 };
 
@@ -34,6 +35,10 @@ void BurstLimitTexPackStart(std::function<void()> save_config);
 void BurstLimitTexPackCancel();
 // Opens texture_pack_url in the browser (download it there and extract it by hand).
 void BurstLimitTexPackOpenPage();
+// Opens the pack author's page (texture_pack_credit_link) in the browser.
+void BurstLimitTexPackOpenCreditLink();
+// "HD Texture Pack by <credit> - <link without https://>", empty without a credit.
+std::string BurstLimitTexPackCreditLine(const BurstLimitTexPackStatus& status);
 // With the pack in the textures replace folder and on: starts making its fast-loading copy now.
 void BurstLimitTexPackPrepareInstalled();
 BurstLimitTexPackStatus BurstLimitTexPackGetStatus();

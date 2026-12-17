@@ -12,7 +12,7 @@
 //   extracted_size = 7945652836    # bytes of the extracted files (free-space check)
 //   files = 3033                   # optional: number of files (extraction progress)
 //   sha256 = "..."                 # optional: of the whole archive (checked before extracting)
-//   credit = "..."                 # optional: shown when it's installed
+//   credit = "..."                 # optional: the author, shown with the download row
 //   url = "https://..."            # one file, or:
 //   repo = "owner/name"            # parts as GitHub release asset ids:
 //   parts = [123, 124]             #   https://api.github.com/repos/<repo>/releases/assets/<id>
@@ -82,8 +82,12 @@ REXCVAR_DEFINE_INT64(texture_pack_size, BURSTLIMIT_PACK_SIZE, "GPU/Texture Repla
                      "has its own)");
 REXCVAR_DEFINE_STRING(texture_pack_sha256, BURSTLIMIT_PACK_SHA256, "GPU/Texture Replacement",
                       "SHA-256 of the texture_pack_url archive (empty = not checked)");
-REXCVAR_DEFINE_STRING(texture_pack_credit, "HD Texture Pack", "GPU/Texture Replacement",
+REXCVAR_DEFINE_STRING(texture_pack_credit, "Prince Vegeta (@SSGPrinceVegeta)", "GPU/Texture Replacement",
                       "Credit shown for the texture_pack_url pack");
+REXCVAR_DEFINE_STRING(texture_pack_credit_link, "https://linktr.ee/ssgprincevegeta",
+                      "GPU/Texture Replacement",
+                      "The pack author's page, shown with texture_pack_credit and opened by the "
+                      "start screen's / settings menu's author link (empty = none)");
 
 namespace {
 
@@ -1032,6 +1036,32 @@ void BurstLimitTexPackOpenPage() {
   ShellExecuteW(nullptr, L"open", Widen(url).c_str(), nullptr, nullptr, SW_SHOWNORMAL);
 }
 
+// The pack author's page (texture_pack_credit_link) in the browser.
+void BurstLimitTexPackOpenCreditLink() {
+  const std::string url = REXCVAR_GET(texture_pack_credit_link);
+  if (!SafeUrl(url)) return;
+  REXLOG_INFO("Texture pack: opening the author's page {} in the browser", url);
+  ShellExecuteW(nullptr, L"open", Widen(url).c_str(), nullptr, nullptr, SW_SHOWNORMAL);
+}
+
+std::string BurstLimitTexPackCreditLine(const BurstLimitTexPackStatus& status) {
+  if (status.credit.empty()) return {};
+  std::string line = "HD Texture Pack by " + status.credit;
+  if (!status.credit_link.empty()) {
+    // Without the scheme and the last slash: shorter, still what to type.
+    std::string shown = status.credit_link;
+    for (const char* scheme : {"https://", "http://"}) {
+      if (shown.rfind(scheme, 0) == 0) {
+        shown.erase(0, std::strlen(scheme));
+        break;
+      }
+    }
+    if (shown.size() > 1 && shown.back() == '/') shown.pop_back();
+    line += " - " + shown;
+  }
+  return line;
+}
+
 void BurstLimitTexPackCancel() {
   GetJob().stop = true;
 }
@@ -1054,6 +1084,15 @@ BurstLimitTexPackStatus BurstLimitTexPackGetStatus() {
     status.state = job.state;
     status.error = job.error;
     status.credit = job.credit;
+  }
+  // Before the pack's details are read (the download not started yet): the credit of a single
+  // archive link is texture_pack_credit (a .toml catalog brings its own once read).
+  if (status.credit.empty() && BurstLimitTexPackConfigured() &&
+      FormatFromName(REXCVAR_GET(texture_pack_url)) != "toml") {
+    status.credit = REXCVAR_GET(texture_pack_credit);
+  }
+  if (!status.credit.empty() && SafeUrl(REXCVAR_GET(texture_pack_credit_link))) {
+    status.credit_link = REXCVAR_GET(texture_pack_credit_link);
   }
   status.busy = job.running;
   const texture_pack::Progress cache = texture_pack::GetProgress();

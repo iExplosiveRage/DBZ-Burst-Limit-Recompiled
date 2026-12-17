@@ -193,7 +193,7 @@ normal Windows program instead of inside an emulator.
   Ranked use Rollback. See [Rollback netcode](#rollback-netcode-beta---since-080). 0.8.1: no slow motion when the
   other player transforms, a steady 60 FPS, crash fixes, a ping / delay line in the corner of online fights.
   0.8.2: stage transitions work again (no more repeating cinematic), an option / room rule to turn them off.
-  0.8.3 / 0.8.4: no netcode changes (Training+ is offline only).
+  0.8.3 - 0.8.5: no netcode changes (Training+ is offline only).
 - **Smooth online fights** (`online_input_delay`): every frame's input is sent right away over a side channel
   and both PCs run it a fixed number of frames later (2-8, the host's choice), instead of the game's 3-frame
   packs - no slow motion while the ping stays under the delay. The guest takes the host's online settings, every
@@ -206,7 +206,7 @@ normal Windows program instead of inside an emulator.
   0.8.4: the dummy you control walks toward you when you push toward your fighter (like Tekken / SF6), Repeat
   Action (Mega Crush, Heavy Smash, Aura Spark, steps, dashes, Teleport, Teleport + Attack), After Hit Timing,
   Stun Gauge (Never Stun), Defense and Hit Property lines, a Training+ entry in the pause menu and Online Rooms
-  Watch.
+  Watch. 0.8.5: Back + LB / RB picks the slot that Back + Y plays (issue #39).
 
   <img src="res/screenshots/training_practice.png" alt="Training+ panel" width="640">
 
@@ -251,6 +251,9 @@ normal Windows program instead of inside an emulator.
   its fast copy is made. If Google Drive's download limit is reached ("too many downloads"), **Open in browser**
   opens the link: download the `.rar` there and extract its `replace` folder into the `textures` folder next
   to `burstlimit.exe` (so the images are in `textures\replace`), then turn on **Texture pack**.
+  The HD Texture Pack is made by **Prince Vegeta** ([@SSGPrinceVegeta](https://x.com/SSGPrinceVegeta)); since
+  0.8.5 the start screen and F1 > GRAPHICS show his credit with the download and **Open the pack author's page**
+  (https://linktr.ee/ssgprincevegeta).
 - **Crash fix** (since 0.6.1): a rare crash while a character select or a fight loads ("Call to invalid
   function 0x0") - a race in the game itself, where a render command could still point at a texture the game
   had just freed. Such commands are now skipped.
@@ -502,10 +505,10 @@ Keyboard: Tab is Back.
 |---|---|
 | **Back** | Pause + the Training+ panel |
 | **Back + X** | 1st press: you control the dummy (push toward your fighter = the dummy walks toward you); 2nd: start recording; 3rd: stop and save the slot |
-| **Back + Y** | Play the recording slot / stop |
+| **Back + Y** | Play the selected slot / stop |
 | **Back + A** | Reset position right away (the game's own reset, no pause menu; Reset Location / swapped sides apply) |
 | **Back + B** | Cancel the recording / stop the playback |
-| **Back + LB / RB** | Recording slot - / + |
+| **Back + LB / RB** | Pick the slot (1-5) that Back + X records and Back + Y plays; turns Playback Slot: Random off (since 0.8.5) |
 
 | Category | Options |
 |---|---|
@@ -632,6 +635,7 @@ lands, advantage = when the defender can act again minus when the attacker can (
 | `texture_replace_cache_folder` | `""` | Where that copy goes (empty = `textures\cache`). Use forward slashes, e.g. `"D:/bl_cache"`. |
 | `texture_pack_url` | the HD Texture Pack (Google Drive) | Since 0.8.4: the pack for F1 > GRAPHICS > Download HD Texture Pack: a .zip / .rar / .7z link, a Google Drive share link or a pack catalog (.toml). Empty = no download item. |
 | `texture_pack_size` / `texture_pack_sha256` / `texture_pack_credit` | the HD Texture Pack's | Since 0.8.4: size in bytes, SHA-256 and credit of the `texture_pack_url` archive (0 / empty = not checked). |
+| `texture_pack_credit_link` | `https://linktr.ee/ssgprincevegeta` | Since 0.8.5: the pack author's page (start screen / F1 > GRAPHICS > Open in browser). |
 | `texture_replace_ram_mb` | `3072` | RAM for decoded replacements; past it the least recently used ones are dropped. Raise it for big packs if you have the RAM (e.g. `12288` with 32 GB). |
 | `texture_folder` | *(exe folder)/textures* | Override the textures folder. |
 | `log_level` | `info` | `debug` / `info` / `warning` / `error`. |
@@ -814,7 +818,7 @@ mods/
 
 ## Known issues
 
-- **Rollback netcode is a beta (0.8.0 - 0.8.4)**: it has mostly been tested with two copies on one PC through
+- **Rollback netcode is a beta (0.8.0 - 0.8.5)**: it has mostly been tested with two copies on one PC through
   simulated ping, jitter and packet loss. At a very high ping (above ~200 ms) a transformation can still slow the
   fight down for a moment. If a match desyncs it ends with a notice; if rollback
   gives you trouble, pick **Netcode: Classic** in the Player Match Room Rules and please report it with both
@@ -887,6 +891,7 @@ generated code (it is regenerated on every build).
   unmodified (`thirdparty/rexglue-sdk/thirdparty/libjuice`).
 - [Xelu's Free Controller Prompts](https://thoseawesomeguys.com/prompts/) by Nicolae "Xelu" Berbece, CC0 (public
   domain) - the PlayStation and Nintendo Switch button icons and the keyboard key icons.
+- HD Texture Pack by **Prince Vegeta** ([@SSGPrinceVegeta](https://x.com/SSGPrinceVegeta), https://linktr.ee/ssgprincevegeta) - the pack the game can download (F1 > GRAPHICS > Download HD Texture Pack); it is not included in the release.
 - Trophy sounds by Spade (free) - the default achievement sounds (`achievement_sound = "tiers"`), `res/sounds`, shipped as `sounds\trophy_*.mp3`.
 - Dragon Ball Z: Burst Limit © Bird Studio/Shueisha, Toei Animation. Published by Bandai Namco Games.
 
