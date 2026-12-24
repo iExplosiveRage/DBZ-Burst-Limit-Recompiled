@@ -69,6 +69,7 @@
 #include <rex/runtime.h>
 #include <rex/ui/imgui_dialog.h>
 #include <rex/ui/immediate_drawer.h>
+#include <rex/ui/overlay/quick_menu.h>
 
 #include "burstlimit_menuart.h"
 
@@ -1841,6 +1842,7 @@ class TrainingPanel final : public rex::ui::ImGuiDialog {
       if (open_) DrawPanel(dl);
       return;
     }
+    if (rex::ui::QuickMenuDialog::IsOpen()) return;  // the settings menu (F1) is on top: nothing over it
     if (g_paused_menu.load()) {
       DrawPauseHint(dl);
     } else if (!Paused(m)) {

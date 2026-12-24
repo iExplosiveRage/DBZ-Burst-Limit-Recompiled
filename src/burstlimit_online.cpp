@@ -13,6 +13,7 @@
 #include <map>
 #include <memory>
 #include <mutex>
+#include <sstream>
 #include <string>
 
 #include <imgui.h>
@@ -48,6 +49,7 @@ constexpr uint32_t kBattleHeld = 0x40000000;
 void BurstLimitNetInputSetup();
 void BurstLimitNetInputFrame(rex::memory::Memory* memory, bool in_match);
 void BurstLimitNetInputMatchEnd(const char* why);
+void BurstLimitFeelReport(const char* why);  // burstlimit_feel.cpp
 int BurstLimitOnlineDelayFrames();
 const char* BurstLimitOnlineHoldReason();
 int BurstLimitOnlineLocalPlayer();
@@ -59,6 +61,7 @@ bool BurstLimitRb2Active();
 
 // v0.8.1 R8: what a player's log needs for "it is slow" - one line per hold of 2 ticks or more with its reason, and
 // one summary line per match.
+REXCVAR_DEFINE_STRING(online_test_match_flags, "", "Debug", "Test: settings per online match: a=1,b=2;a=0,b=2 (the first match; the second; ...)");
 REXCVAR_DEFINE_BOOL(online_hold_log, true, "Patches",
                     "Online: log every hold of 2 ticks or more with its reason ([OnlineHold], at most 400 lines per match)");
 REXCVAR_DEFINE_BOOL(online_match_summary, true, "Patches",
@@ -95,6 +98,7 @@ uint32_t LoadU32(rex::memory::Memory* memory, uint32_t address) {
 }
 
 struct StallCounter {
+  int64_t last_ms = 0, own_gap_ms = 0, own_gap_at = 0;  // this PC stood still itself (no tick at all)
   bool active = false;
   uint64_t ticks = 0, held = 0, holds = 0;
   uint32_t run = 0, longest = 0;
@@ -141,6 +145,23 @@ std::string AlertCounts(bool reset) {
   return out.empty() ? std::string("none") : out;
 }
 
+// Test: other settings per match in one session ("a=1,b=2;a=0,b=2": the first match, the second, then again).
+void ApplyMatchFlags() {
+  const std::string all = REXCVAR_GET(online_test_match_flags);
+  if (all.empty()) return;
+  static size_t match = 0;
+  std::vector<std::string> sets;
+  std::stringstream in(all);
+  for (std::string part; std::getline(in, part, ';');) sets.push_back(part);
+  std::stringstream one(sets[match++ % sets.size()]);
+  for (std::string flag; std::getline(one, flag, ',');) {
+    const size_t eq = flag.find('=');
+    if (eq == std::string::npos) continue;
+    const bool ok = rex::cvar::SetFlagByName(flag.substr(0, eq), flag.substr(eq + 1));
+    REXLOG_WARN("[Feel] TEST: match {}: {}{}", match, flag, ok ? "" : " REFUSED");
+  }
+}
+
 void FlushStalls(const char* why) {
   StallCounter& s = g_stalls;
   if (!s.active) {
@@ -159,6 +180,17 @@ void FlushStalls(const char* why) {
                             100.0 * double(s.phase_held[p]) / double(s.phase_ticks[p]), s.phase_longest[p]);
   }
   if (!by_phase.empty()) REXLOG_WARN("[OnlineStalls] held by battle phase (held/ticks){}", by_phase);
+  // Why a match that waited (or stood still) ended: the game itself only goes back to its menu after 10 s.
+  if (std::string_view(why) == "session closed") {
+    const int64_t now = NowMs(), waited = s.run ? now - s.run_start_ms : 0;
+    if (waited >= 4000) {
+      BurstLimitOnlineGameNotice(fmt::format("The match ended: nothing arrived from the other player for {} seconds", waited / 1000), 12.0);
+      REXLOG_WARN("[OnlineMatch] ended after waiting {} ms for the other player", waited);
+    } else if (s.own_gap_ms >= 4000 && now - s.own_gap_at < 30000) {
+      BurstLimitOnlineGameNotice(fmt::format("The match ended: the game stood still on this PC for {} seconds", s.own_gap_ms / 1000), 12.0);
+      REXLOG_WARN("[OnlineMatch] ended after this PC stood still for {} ms", s.own_gap_ms);
+    }
+  }
   EndHoldRun(s, NowMs());
   if (REXCVAR_GET(online_match_summary)) {
     std::string reasons;
@@ -171,11 +203,13 @@ void FlushStalls(const char* why) {
                 s.ticks ? 100.0 * double(s.held) / double(s.ticks) : 0.0, s.holds, s.longest, s.phase_ticks[2], s.phase_held[2],
                 s.phase_ticks[2] ? 100.0 * double(s.phase_held[2]) / double(s.phase_ticks[2]) : 0.0, s.phase_longest[2],
                 reasons.empty() ? std::string(" -") : reasons);
+    BurstLimitFeelReport(why);
     if (s.rollback_seen) REXLOG_WARN("[OnlineMatch] engine: {}", BurstLimitRb2MatchStats(true));
     if (REXCVAR_GET(online_alerts)) REXLOG_WARN("[OnlineMatch] alerts: {}", AlertCounts(true));
   }
   s = StallCounter{};
   BurstLimitNetInputMatchEnd(why);
+  ApplyMatchFlags();
 }
 
 // A notice from the game's own code (BurstLimitOnlineGameNotice), shown like
@@ -378,14 +412,22 @@ std::unique_ptr<rex::ui::ImGuiDialog> BurstLimitCreateOnlineNotice(rex::ui::ImGu
 
 // burstlimit_online_rules.cpp: the Player Match room rules' tick.
 void BurstLimitOnlineRulesFrame(rex::memory::Memory* memory);
+// burstlimit_loadwait.cpp: the end of a wait for the other PC to load.
+void BurstLimitOnlineLoadWaitFrame();
 
 // Every game tick (BurstLimitCameraFrame): count the frames the online battle
 // is held waiting for input. One line every 10 s and a total per match.
 void BurstLimitOnlineFrame(rex::memory::Memory* memory) {
   StallCounter& s = g_stalls;
+  static bool first = true;
+  if (first) {
+    first = false;
+    ApplyMatchFlags();
+  }
   if (memory) {
     BurstLimitOnlineRulesFrame(memory);
   }
+  BurstLimitOnlineLoadWaitFrame();
   if (!rex::net::IsGameSessionOpen() || !memory) {
     FlushStalls("session closed");
     if (memory) {
@@ -406,10 +448,16 @@ void BurstLimitOnlineFrame(rex::memory::Memory* memory) {
   const int64_t now = NowMs();
   if (!s.active) {
     s.active = true;
+    s.last_ms = now;
     s.window_start_ms = now;
     BurstLimitRb2MatchStats(true);  // R8: the engine's counters of this match start here
   }
   if (BurstLimitRb2Active()) s.rollback_seen = true;
+  if (now - s.last_ms >= 1000) {
+    s.own_gap_ms = now - s.last_ms;
+    s.own_gap_at = now;
+  }
+  s.last_ms = now;
   ++s.ticks;
   ++s.window_ticks;
   const uint32_t phase = LoadU32(memory, 0x841B5228) & 15u;

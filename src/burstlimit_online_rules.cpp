@@ -709,9 +709,28 @@ void BurstLimitOnlineRulesBattleSetup() {
               LoadU32(memory, request + kRequestMode), NetcodeText(rules.netcode), rules.stage ? "on" : "off");
 }
 
-// burstlimit_netinput.cpp, at each match reset: the agreed rules' netcode in a
-// Player Match of the lobby (1 Rollback, 0 Classic). false = no rules agreed
-// (Quick Match, Ranked, LAN / VPN): the caller uses its default.
+// burstlimit_agree.cpp: the rules this PC would use now, and the host's for a guest that missed them.
+bool BurstLimitOnlineRulesGet(uint8_t* out) {
+  rex::memory::Memory* memory = GuestMemory();
+  const int side = LocalSide(memory);
+  if (side < 0 || GameType(memory) != 1) return false;
+  std::lock_guard<std::mutex> lock(g_state.mutex);
+  if (side == 0 ? g_state.host != HostPhase::kDone : g_state.guest != GuestPhase::kHave) return false;
+  PackRules(side == 0 ? g_state.sent : g_state.received, out);
+  return true;
+}
+bool BurstLimitOnlineRulesAdopt(const uint8_t* in) {
+  rex::memory::Memory* memory = GuestMemory();
+  Rules rules;
+  if (LocalSide(memory) != 1 || GameType(memory) != 1 || !UnpackRules(in, &rules)) return false;
+  std::lock_guard<std::mutex> lock(g_state.mutex);
+  g_state.received = rules;
+  g_state.guest = GuestPhase::kHave;
+  g_state.have_ms = NowMs();
+  g_state.write_room = true;
+  return true;
+}
+
 // issue #33: the agreed rules' stage transitions (1 on, 0 off); false = no rules agreed (not a Player Match room).
 bool BurstLimitOnlineRulesStageTransitions(int* on) {
   rex::memory::Memory* memory = GuestMemory();
@@ -731,6 +750,9 @@ bool BurstLimitOnlineRulesStageTransitions(int* on) {
   return false;
 }
 
+// burstlimit_netinput.cpp, at each match reset: the agreed rules' netcode in a
+// Player Match of the lobby (1 Rollback, 0 Classic). false = no rules agreed
+// (Quick Match, Ranked, LAN / VPN): the caller uses its default.
 bool BurstLimitOnlineRulesNetcode(int* netcode) {
   rex::memory::Memory* memory = GuestMemory();
   const int side = LocalSide(memory);

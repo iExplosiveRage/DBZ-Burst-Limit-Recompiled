@@ -60,6 +60,7 @@
 #include <rex/ppc/context.h>
 #include <rex/ppc/func.h>
 #include <rex/perf/frame_rate.h>
+#include <rex/net/session.h>
 #include <rex/runtime.h>
 #include <rex/system/guest_locks.h>
 #include <rex/system/thread_state.h>
@@ -80,6 +81,10 @@ extern "C" unsigned char rb2_dirty[0x100000];
 // tracked page) - those writes were invisible: never undone, and wiped out when the tracked view's page was restored.
 // Every write is noted on the TRACKED view of its physical page (rb2_phys_canon, built when tracking starts).
 uint32_t* rb2_phys_canon = nullptr;  // per physical page: the tracked guest page number, 0 = none
+void BurstLimitFeelRewindBegin(rex::memory::Memory* m);  // burstlimit_feel.cpp
+void BurstLimitFeelRewindEnd(rex::memory::Memory* m, double park_ms, double cost_ms);
+void BurstLimitFeelReport(const char* why);
+void BurstLimitFeelFrameStart();
 REXCVAR_DEFINE_BOOL(rb2_phys_canon_on, true, "Debug", "Rollback: writes through any view of physical memory are noted on its tracked view");
 static inline uint32_t CanonAddr(uint32_t x) {
   if (x < 0xA0000000u || !rb2_phys_canon) return x;
@@ -212,6 +217,7 @@ std::string BurstLimitRb2PaceStats();
 REXCVAR_DECLARE(int32_t, rb2_tex_audit);
 bool BurstLimitRollback2Online();  // burstlimit_netinput.cpp: a lobby match whose netcode is rollback
 void BurstLimitOnlineAlert(const char* kind, const std::string& text);  // burstlimit_online.cpp (v0.8.1 R8, build 151)
+void BurstLimitOnlineGameNotice(const std::string& text, double seconds);
 bool Rb2EngineOn();
 // Store watch (diagnostic, rb2_watch): every store into [lo, lo + size) is reported with its function.
 extern "C" unsigned int rb2_watch_lo, rb2_watch_size;
@@ -1604,6 +1610,9 @@ void CrashTestTick(bool main_thread) {
 }
 std::atomic<bool> g_dump_request{false};
 REXCVAR_DEFINE_INT32(rb2_dump_frame, 0, "Debug", "Rollback (rollback3): dump every guest thread's call chain at this engine frame (and 600 frames later), 0 off");
+// The list of this process's threads for the raw hang dump. The system walks the threads of every program for it: 25 ms,
+// which used to be one long frame every ten seconds of a fight. The watch thread does it.
+std::atomic<bool> g_cache_threads{false};
 void WatchMain() {
   BuildFuncTable();
   static std::vector<std::pair<uintptr_t, uint32_t>> table;
@@ -1620,6 +1629,7 @@ void WatchMain() {
   int reported = 0;
   for (;;) {
     std::this_thread::sleep_for(std::chrono::milliseconds(100));
+    if (g_cache_threads.exchange(false)) CacheThreadIds();
     {  // rollback3 diagnostics: the GPU thread's state every 5 s while an engine runs (the screen froze at the first
        // rewinds while the fight went on)
       static int ticks = 0;
@@ -1715,6 +1725,8 @@ bool ResGuardOn();
 int64_t BurstLimitRb2LoopPeekRewind();
 bool g_draining = false;  // the fight paused with unsettled predictions: settle them, predict nothing new
 int64_t BurstLimitOnlineOldestUnsettled();
+int BurstLimitOnlineUnsettledDepth();
+void BurstLimitOnlineSendAgain();
 void BurstLimitOnlinePeekInbox();  // burstlimit_netinput.cpp (R19)
 bool BurstLimitOnlineEngineDelayOk();  // burstlimit_netinput.cpp: the delay is the one the fight started with  // burstlimit_netinput.cpp: oldest engine frame consumed with an unsettled prediction, -1 none
 // Cosmetic random numbers (everything but the fight's logic windows): the main thread's stream is part
@@ -1886,7 +1898,8 @@ void Setup(rex::memory::Memory* m) {
   Log(fmt::format("sync: {} pages excluded, {} update tasks left out of resims", excluded, g_resim_skip.size()));
   s.between.assign(pages, 0);
   s.hot.clear();
-  s.post.resize(pages * size_t(kPage));
+  // only the older engine (rb2_track=false) compares with a second copy: 380 MB and 75 ms at FIGHT for nothing
+  if (!REXCVAR_GET(rb2_track)) s.post.resize(pages * size_t(kPage));
   s.have_post = false;
 }
 
@@ -2339,6 +2352,184 @@ REXCVAR_DEFINE_INT32(rb2_settle, 30, "Debug", "Rollback (rollback3): engine fram
 int64_t SettleFrames() { return std::max(REXCVAR_GET(rb2_settle), 21); }  // 21 as with the old 20-frame ring: a rewind needs its logs anyway (TrkRewind refuses without them)
 int64_t g_cine_frame[kRing];  // engine frame that ran in a cinematic (supers, Drama Pieces...), -1 not
 int64_t g_cine_rewinds = 0;
+uint32_t g_game_rng_at[kRing] = {};  // the gameplay generator (0x84140EDC) as each live frame found it
+int64_t g_game_rng_same = 0, g_game_rng_differ = 0;  // ... and after a test rewind to the same frame
+// ---- determinism test (v0.8.6) ------------------------------------------------------------------
+// Two PCs online have different random number states (each game seeds its generator from its own clock). The
+// question this answers with one instance: does any of the fight's logic use them? The offline rewind test
+// (rb2_sync, versus2p) replays n frames with another random number state (nt_rng_perturb) and the same inputs;
+// a gameplay field that then differs would also differ between two PCs. nt_words feeds both players scripted
+// command words keyed by the input frame (live and replayed alike), so every run tries many moves.
+REXCVAR_DEFINE_INT32(nt_seed, 0x12345678, "Debug", "Determinism test: the gameplay generator's seed offline");
+REXCVAR_DEFINE_INT32(nt_rng_perturb, 0, "Debug", "Determinism test: every offline test rewind replays with another random number state: 1 the cosmetic generator (0x842F9334, never the same on two PCs), 2 the gameplay generator (0x84140ED0, seeded alike on both), 3 both");
+REXCVAR_DEFINE_INT32(nt_words, 0, "Debug", "Determinism test: seed of the scripted command words for both players (0 off; versus2p, needs rb2_sync)");
+REXCVAR_DEFINE_STRING(nt_trace, "", "Debug",
+                      "Determinism test: writes the fight's state before every consumed input frame to this file (rollback engine off: "
+                      "two runs with the same nt_words are two PCs in Classic, one after the other; compare with nt_diff.py)");
+REXCVAR_DEFINE_STRING(nt_hold, "", "Debug",
+                      "Determinism test: n:len - about every n-th tick the input driver waits len ticks for the other PC, as it does "
+                      "online when the other PC's input is late (offline fights only)");
+namespace nt {
+int Seed() { return REXCVAR_GET(nt_words); }
+int GameSeed() { return REXCVAR_GET(nt_seed); }
+uint32_t Hash(uint32_t a, uint32_t b, uint32_t c) {
+  uint32_t h = a * 0x9E3779B1u ^ b * 0x85EBCA77u ^ c * 0xC2B2AE3Du;
+  h ^= h >> 15; h *= 0x2C1B3C6Du; h ^= h >> 12; h *= 0x297A2D39u; h ^= h >> 15;
+  return h;
+}
+void PerturbRng(rex::memory::Memory* m, int64_t now) {
+  const int which = REXCVAR_GET(nt_rng_perturb);
+  if (which & 1) {
+    const uint32_t v = U32(m, 0x842F9334u) ^ Hash(0x5EED, uint32_t(now), 7);
+    rex::memory::store_and_swap<uint32_t>(m->TranslateVirtual<uint8_t*>(0x842F9334u), v);
+    HostWrite(0x842F9334u, 4, 0);
+  }
+  if (which & 2) {
+    for (uint32_t k = 0; k < 4; ++k)
+      rex::memory::store_and_swap<uint32_t>(m->TranslateVirtual<uint8_t*>(0x84140ED0u + 4 * k), U32(m, 0x84140ED0u + 4 * k) ^ Hash(0x5EED, uint32_t(now), 11 + k));
+    HostWrite(0x84140ED0u, 16, 0);
+  }
+}
+constexpr uint64_t Btn(int a, int b) { return (1ull << a) | (1ull << b); }
+uint64_t Word(uint32_t seed, uint32_t p, int32_t c) {
+  static const uint64_t kB1 = Btn(50, 40), kB2 = Btn(51, 41), kB = Btn(52, 42), kY = Btn(53, 43), kRT = Btn(54, 38), kLT = Btn(55, 39),
+                        kRB = Btn(56, 44), kLB = Btn(57, 45);
+  static const uint64_t kDir[] = {0, 0x1001000000000000ull, 0x1001000000000000ull, 0x0400400000000000ull, 0x2002002000000000ull, 0x0800801000000000ull};
+  static const uint64_t kMove[] = {kB1, kB1, kB1, kB2, kB2, kB, kB, kY, kY, kB | kRT, kY | kRT, kY | kB | kRT, kLB, kRB, kLB | kLT, kRB | kLT,
+                                   kRB | kRT, kLB | kRB, kLT, kRT, kB1 | kB2, 0};
+  const uint32_t h = Hash(seed, p + 1, uint32_t(c) / 14);
+  const uint64_t dir = kDir[(h >> 8) % std::size(kDir)], move = kMove[(h >> 16) % std::size(kMove)];
+  const int at = c % 14, hold = 3 + int((h >> 4) % 10);
+  if ((h & 15) == 0) return (at % 7) < 4 ? dir : 0;  // a double tap: dash / side dash
+  return at < hold ? dir | move : 0;
+}
+// Both fighters' ki to its maximum every 60 input frames, HP to its maximum every 30: moves stay available and nobody dies.
+void Refill(rex::memory::Memory* m, int32_t c) {
+  if (c % 30 || U32(m, 0x841B5228) != 2) return;
+  for (int i = 0; i < 2; ++i) {
+    const uint32_t player = U32(m, 0x84239C10 + 4 * i);
+    const uint32_t f = player && Committed(m, player + 44, 4) ? U32(m, player + 44) : 0;
+    if (!f || !Committed(m, f + 1236, 12)) continue;
+    const uint32_t ki = U32(m, f + 1244), hp = U32(m, f + 1236);  // high half value | low half maximum
+    if (c % 60 == 0) rex::memory::store_and_swap<uint32_t>(m->TranslateVirtual<uint8_t*>(f + 1244), (ki & 0xFFFFu) << 16 | (ki & 0xFFFFu));
+    rex::memory::store_and_swap<uint32_t>(m->TranslateVirtual<uint8_t*>(f + 1236), (hp & 0xFFFFu) << 16 | (hp & 0xFFFFu));
+    rex::memory::store_and_swap<uint16_t>(m->TranslateVirtual<uint8_t*>(f + 1240), uint16_t(hp & 0xFFFFu));
+    if (rb2_track_on) HostWrite(f + 1236, 12, 0);
+  }
+}
+// One line per consumed input frame: the state the frames before it left.
+void Trace(rex::memory::Memory* m, int32_t c) {
+  static FILE* f = nullptr;
+  static bool tried = false;
+  static int32_t last = -1;
+  if (!tried) {
+    tried = true;
+    if (const std::string& path = REXCVAR_GET(nt_trace); !path.empty()) f = std::fopen(path.c_str(), "wb");
+  }
+  if (!f || c == last) return;
+  last = c;
+  std::string line = fmt::format("{} {} {:08X} {:08X}:{:08X}", c, U32(m, 0x841B5228), U32(m, 0x841B5140u + 276), U32(m, 0x84140ED0u), U32(m, 0x84140EDCu));
+  for (int i = 0; i < 2; ++i) {
+    const uint32_t player = U32(m, 0x84239C10 + 4 * i);
+    const uint32_t p = player && Committed(m, player + 44, 4) ? U32(m, player + 44) : 0;
+    if (!p || !Committed(m, p, 0x1400)) { line += " -"; continue; }
+    line += " ";
+    // every word that is not a guest address (addresses differ from run to run)
+    for (uint32_t o = 0; o < 0x1400; o += 4) {
+      const uint32_t v = U32(m, p + o);
+      line += (v >= 0x40000000u && v < 0x50000000u) || v >= 0x82000000u && v < 0xBF000000u || v >= 0xC4000000u ? std::string("P;") : fmt::format("{:X};", v);
+    }
+  }
+  line += "\n";
+  std::fwrite(line.data(), 1, line.size(), f);
+  if (c % 60 == 0) std::fflush(f);
+}
+// Who takes numbers from the gameplay generator (sub_82123390 through 82176EB8 / 8217E018), and in which ticks.
+bool g_held = false;
+std::map<std::pair<uint32_t, bool>, int64_t> g_game_rng;
+void NoteGameRng(uint32_t lr, uint32_t caller_sp_lr) {
+  std::lock_guard<std::mutex> lock(g_rng_mutex);
+  const int64_t n = ++g_game_rng[{lr, g_held}];
+  (void)caller_sp_lr;
+  if (n == 1) Log(fmt::format("NT gameplay generator: caller {:08X} {} (first time)", lr, g_held ? "IN A HELD TICK" : "in a normal tick"));
+}
+// The driver's state around the first emulated hold (24 lines).
+int g_probe = 0;
+void Probe(rex::memory::Memory* m, const char* what) {
+  if (!m || g_probe <= 0) return;
+  if (--g_probe == 0) g_probe = -1;
+  const uint32_t mgr = U32(m, 0x841B5EA4), battle = U32(m, 0x841B5130);
+  if (!mgr || !battle) return;
+  Log(fmt::format("NT driver {}: state {} tick {} last {} wait {} battle flags {:08X}", what, U32(m, mgr + 1632), U32(m, mgr + 1584),
+                  U32(m, mgr + 1588), U32(m, mgr + 1596), U32(m, battle + 260)));
+}
+// The hold test: is this tick one the driver waits in?
+bool HoldNow(rex::memory::Memory* m) {
+  static int every = -1, len = 0, left = 0;
+  static uint32_t tick = 0;
+  if (every < 0) {
+    every = 0;
+    unsigned a = 0, b = 0;
+    if (std::sscanf(REXCVAR_GET(nt_hold).c_str(), "%u:%u", &a, &b) == 2 && a && b) { every = int(a); len = int(b); }
+  }
+  if (!every || !U32(m, 0x841B5130)) return false;
+  ++tick;
+  if (left > 0) { --left; return true; }
+  if (Hash(0x401D, tick, 3) % uint32_t(every) == 0) { left = len - 1; return true; }
+  return false;
+}
+struct Field { const char* name; uint32_t offset; };
+constexpr Field kFields[] = {{"x", 0x90}, {"y", 0x94}, {"z", 0x98}, {"action", 0x750}, {"hp", 1236}, {"ki", 1244}};
+int64_t same = 0, differ = 0;
+std::map<uint32_t, int64_t> callers;                       // fight-window random number callers (lr): frames seen
+std::map<std::string, std::pair<int64_t, int64_t>> acts;   // the fighters' actions: tests, tests that differed
+void Compare(const std::vector<uint8_t>& want, const std::vector<uint8_t>& got, int64_t now, int n) {
+  if (REXCVAR_GET(nt_words) <= 0) return;
+  auto word = [](const std::vector<uint8_t>& v, uint32_t o) { return uint32_t(v[o]) << 24 | uint32_t(v[o + 1]) << 16 | uint32_t(v[o + 2]) << 8 | v[o + 3]; };
+  std::string d;
+  if (word(want, 276) != word(got, 276)) d += fmt::format(" clock {:08X}->{:08X}", word(want, 276), word(got, 276));
+  std::string pair;
+  for (int side = 0; side < 2; ++side) {
+    const uint32_t base = side ? kBlobF1 : kBlobF0;
+    pair += fmt::format("{}{}", side ? "/" : "", word(want, base + 0x750));
+    for (const Field& f : kFields) {
+      const uint32_t a = word(want, base + f.offset), b = word(got, base + f.offset);
+      if (a == b) continue;
+      if (f.offset < 0xA0) {
+        float fa, fb;
+        std::memcpy(&fa, &a, 4); std::memcpy(&fb, &b, 4);
+        d += fmt::format(" f{}.{} {:.4f}->{:.4f}", side, f.name, fa, fb);
+      } else {
+        d += fmt::format(" f{}.{} {:X}->{:X}", side, f.name, a, b);
+      }
+    }
+  }
+  std::string who;
+  {
+    std::lock_guard<std::mutex> lock(g_rng_mutex);
+    std::map<uint32_t, int> in;
+    for (int64_t f = now - n; f < now; ++f)
+      for (const auto& [lr, k] : g_rng_trk[((f % kRing) + kRing) % kRing]) in[lr] += k;
+    for (const auto& [lr, k] : in) { ++callers[lr]; who += fmt::format(" {:08X}x{}", lr, k); }
+  }
+  auto& act = acts[pair];
+  ++act.first;
+  if (d.empty()) {
+    ++same;
+  } else {
+    ++differ;
+    ++act.second;
+    if (differ <= 400) Log(fmt::format("NT DIFFER frame {} depth {} actions {}:{} | random number callers:{}", now, n, pair, d, who));
+  }
+  if ((same + differ) % 200 == 0) {
+    std::string list;
+    for (const auto& [lr, k] : callers) list += fmt::format(" {:08X}:{}", lr, k);
+    Log(fmt::format("NT summary: generator {} same / {} differ, gameplay {} same / {} differ (random numbers {}), {} action pairs, random number callers in tested frames:{}", g_game_rng_same, g_game_rng_differ, same,
+                    differ, REXCVAR_GET(nt_rng_perturb) ? "changed" : "as recorded", acts.size(), list));
+    rex::FlushLogging();
+  }
+}
+}  // namespace nt
 struct Undo {
   int64_t frame = 0;
   std::vector<uint32_t> pages;
@@ -2432,6 +2623,7 @@ void AliasDiag() {
 // failed allocation ends ROLLBACK (not the game) until the engine's next pause: the logs are dropped, the shadow
 // is copied whole again (the body stopped in the middle), no log is kept and nothing is predicted - the fight
 // waits for the real inputs, as it does in the settle frames.
+REXCVAR_DEFINE_BOOL(rb2_fail_shadow, false, "Debug", "Rollback test: the engine's page copy fails with std::bad_alloc");
 REXCVAR_DEFINE_INT32(rb2_fail_alloc_at, 0, "Debug", "Rollback test (R18): the undo log of this engine frame fails with std::bad_alloc after 40 pages (0 off)");
 REXCVAR_DEFINE_BOOL(rb2_oom_clear_fill, true, "Debug", "Rollback (review L2): the out-of-memory recovery also clears the fill-class block marks of the tracked pages (off = builds up to 152)");
 std::atomic<bool> g_log_oom{false};
@@ -2718,6 +2910,7 @@ std::atomic<int> g_park_req{0}, g_parked{0};
 std::atomic<int64_t> g_park_timeouts{0}, g_park_ok{0};
 double g_park_wait_ms_sum = 0, g_park_wait_ms_peak = 0, g_park_wait_ms_peak_match = 0;
 REXCVAR_DEFINE_BOOL(rb2_park_render, true, "Debug", "Rollback (rollback3): the render loop thread waits at its loop head while a rewind restores and resimulates");
+REXCVAR_DEFINE_BOOL(rb2_early_shadow, true, "Debug", "Rollback: the memory of the engine's copy is taken during the match's intro, not at FIGHT");
 REXCVAR_DEFINE_BOOL(rb2_park_early, true, "Debug", "Rollback (rollback3): the render loop is asked to park before the frame log of a rewind frame (shorter waits)");
 REXCVAR_DEFINE_INT32(rb2_park_wait_ms, 250, "Debug", "Rollback (rollback3): how long a rewind waits for the render loop to park (v0.8.0: 40, then it went on unparked)");
 // v0.8.1 R9: (1) the hand-shake carries a generation: the main thread waits for the park of ITS request (with the
@@ -2742,6 +2935,7 @@ bool g_park_defer_test_stop = false;
 void ReleaseDeferredPark(const char* why);
 double g_park_pre_ms = 0;          // waited in TrkFrameA already (strict), added to the rewind's park wait
 std::atomic<uint64_t> g_park_timed_out_gen{0};  // review M1: the request generation the render loop gave up on
+double g_park_wait_ms_last = 0;
 void ParkRequest() {  // idempotent while a request is outstanding (a new one after the render loop gave up on it)
   if (!g_park_req.load() || g_park_gen.load() == g_park_timed_out_gen.load()) {
     g_park_gen.fetch_add(1);
@@ -2773,6 +2967,7 @@ struct RenderPark {
     const double w = Ms(t0, Clock::now()) + g_park_pre_ms;
     g_park_pre_ms = 0;
     g_park_wait_ms_sum += w;
+    g_park_wait_ms_last = w;
     g_park_wait_ms_peak = std::max(g_park_wait_ms_peak, w);
     g_park_wait_ms_peak_match = std::max(g_park_wait_ms_peak_match, w);
   }
@@ -3122,6 +3317,7 @@ bool FxAudit(rex::memory::Memory* m, const char* point, int64_t frame, int k) {
 }
 
 bool TrkRewind(rex::memory::Memory* m, PPCContext& ctx, uint8_t* base, int n, bool verify = true) {
+  if (!verify) BurstLimitFeelRewindBegin(m);
   const int64_t now = s.frame;
   if (t.logs.size() < size_t(n) || t.logs.back().frame != now - 1 || t.logs[t.logs.size() - n].frame != now - n) {
     ++t.refused_nologs;
@@ -3518,6 +3714,7 @@ bool TrkRewind(rex::memory::Memory* m, PPCContext& ctx, uint8_t* base, int n, bo
   render_park.reset();  // the resim runs with the render loop going again (the effects code waits on it)
   if (now < REXCVAR_GET(rb2_pool_trace) || t.rewinds + t.online_rewinds < 2) PoolDump("restored");
   g_cosmetic_main = t.cosmetic[(now - n) % kRing];
+  if (verify && REXCVAR_GET(nt_rng_perturb)) nt::PerturbRng(m, now);
   const double restore = Ms(a, Clock::now());
   t.restore_ms += restore;
   double peak = 0, sum = 0;
@@ -3570,6 +3767,7 @@ bool TrkRewind(rex::memory::Memory* m, PPCContext& ctx, uint8_t* base, int n, bo
     t.online_depth_sum += n;
     t.online_max_depth = std::max(t.online_max_depth, n);
     t.online_cost_ms += restore + sum;
+    BurstLimitFeelRewindEnd(m, g_park_wait_ms_last, restore + sum);
     t.online_cost_peak = std::max(t.online_cost_peak, restore + sum);
     t.match_max_depth = std::max(t.match_max_depth, n);
     t.match_cost_peak = std::max(t.match_cost_peak, restore + sum);
@@ -3655,6 +3853,12 @@ bool TrkRewind(rex::memory::Memory* m, PPCContext& ctx, uint8_t* base, int n, bo
     const auto& want = t.blobs[now % kRing];
     if (t.blob_frame[now % kRing] == now && !want.empty()) {
       const auto got = FpBlob(m);
+      nt::Compare(want, got, now, n);
+      if (const uint32_t a = g_game_rng_at[now % kRing], b = U32(m, 0x84140EDCu); a == b) {
+        ++g_game_rng_same;
+      } else if (++g_game_rng_differ <= 50) {
+        Log(fmt::format("the gameplay generator DIFFERS after the rewind at frame {} depth {}: {:08X}->{:08X}", now, n, a, b));
+      }
       if (got != want) { fp = "fight state DIFFERS: " + BlobDiff(want, got) + RngTrkDiff(now - n, now); ++t.fp_differ; } else ++t.fp_same;
     }
   }
@@ -3729,6 +3933,43 @@ void RescanLog(rex::memory::Memory* m, const char* why) {
                     why, add >> 10, added.empty() ? " -" : added, add ? " ..." : "", rem >> 10, removed.empty() ? " -" : removed, rem ? " ..." : "",
                     Ms(a, Clock::now())));
   }
+}
+
+bool g_shadow_failed = false;  // no memory for the engine's page copy: off for the rest of this process
+// v0.8.6: when the other PC stood still for more than a second (a slow disk, another window), this one went on
+// running frames in which the fight waits. Each of them takes a place in the engine's ring of 64, so the frames with
+// wrong guesses from just before the stop fell out of it, their rewinds were refused ("too deep") and the match went on
+// with other inputs than the other PC's: a desync. MEASURED n4: a stop of 4 s, 5 of 5 rewinds refused (depth 242).
+// Now the whole frame stands still before the oldest open guess leaves the ring, until its input is here.
+REXCVAR_DEFINE_INT32(rb2_wait_inputs_ms, 8000, "Debug", "Online rollback: how long the game stands still for the other PC's inputs before a wrong guess could no longer be put right (0 off = v0.8.5)");
+int64_t g_wait_inputs = 0, g_wait_inputs_vain = 0;
+void WaitForInputs() {
+  static int64_t gave_up_until = -1;
+  if (s.frame < gave_up_until && s.frame + 2 * kRing > gave_up_until) return;
+  const int limit = REXCVAR_GET(rb2_wait_inputs_ms);
+  if (limit <= 0 || BurstLimitOnlineUnsettledDepth() < kRing - 12 || BurstLimitRb2LoopPeekRewind() >= 0) return;
+  const auto t0 = Clock::now();
+  auto sent = t0;
+  bool here = false;
+  while (Ms(t0, Clock::now()) < limit && rex::net::IsGameSessionOpen()) {
+    std::this_thread::sleep_for(std::chrono::milliseconds(2));
+    g_last_frame.store(Clock::now().time_since_epoch().count());
+    if (Ms(sent, Clock::now()) > 30) {
+      sent = Clock::now();
+      BurstLimitOnlineSendAgain();
+    }
+    BurstLimitOnlinePeekInbox();
+    if (BurstLimitRb2LoopPeekRewind() >= 0 || BurstLimitOnlineUnsettledDepth() < kRing - 12) {
+      here = true;
+      break;
+    }
+  }
+  ++g_wait_inputs;
+  if (!here) {
+    ++g_wait_inputs_vain;
+    gave_up_until = s.frame + kRing;
+  }
+  BurstLimitOnlineAlert("stood still", fmt::format("{:.0f} ms for the other PC's inputs{}", Ms(t0, Clock::now()), here ? "" : " (they did not come)"));
 }
 
 void TrkFrameA(rex::memory::Memory* m, PPCContext& ctx, uint8_t* base) {
@@ -3849,8 +4090,27 @@ void TrkFrameA(rex::memory::Memory* m, PPCContext& ctx, uint8_t* base) {
   }
   if (!t.ready) {
     rb2_cri_on = 0;
-    if (!fighting) return;
+    // The set-up below stands between "FIGHT!" and the first tick: 150-310 ms, most of it the system handing out the
+    // 380 MB of the copy page by page. That part is done on a thread of its own while the match's intro runs.
+    static std::vector<uint8_t> early;
+    static std::atomic<int> early_state{0};  // 1 running, 2 done
+    if (!fighting && battle && !g_shadow_failed && REXCVAR_GET(rb2_early_shadow) && !REXCVAR_GET(rb2_fail_shadow) &&
+        (BurstLimitRollback2Online() || REXCVAR_GET(rb2_loop) > 0) && early_state.load() == 0) {
+      early_state.store(1);
+      std::thread([] {
+        try {
+          early.resize(size_t(104'000) * kPage);  // 98,000 pages are tracked; short of that, the rest comes at FIGHT
+        } catch (const std::bad_alloc&) {
+        }
+        early_state.store(2, std::memory_order_release);
+      }).detach();
+    }
+    if (!fighting || g_shadow_failed) return;
+    const auto setup_start = Clock::now();
+    while (early_state.load(std::memory_order_acquire) == 1) std::this_thread::sleep_for(std::chrono::milliseconds(1));
+    if (!early.empty() && t.shadow.empty()) t.shadow.swap(early);
     Setup(m);
+    const double scan_ms = Ms(setup_start, Clock::now());
     t.gp.resize(s.host.size());
     for (size_t i = 0; i < s.host.size(); ++i) t.gp[i] = s.addr[i] >> 12;
     {  // the tracked view of each physical page (see rb2_phys_canon)
@@ -3867,7 +4127,19 @@ void TrkFrameA(rex::memory::Memory* m, PPCContext& ctx, uint8_t* base) {
       Log(fmt::format("physical pages tracked {} ({} tracked in two views); writes through other views are noted on them: {}", views,
                       doubles, rb2_phys_canon ? "yes" : "no"));
     }
-    t.shadow.resize(s.host.size() * size_t(kPage));
+    try {
+      if (REXCVAR_GET(rb2_fail_shadow)) throw std::bad_alloc();  // test
+      t.shadow.resize(s.host.size() * size_t(kPage));
+    } catch (const std::bad_alloc&) {
+      // not enough memory for the engine. Offline nothing needs it. An online rollback match ends (netinput, "ending"):
+      // MEASURED s4: played on without the engine, this PC took the words the other PC's rewinds pack again into the
+      // game's own packets (only the engine's consume fix puts the sent ones back) - desync at the first presses
+      g_shadow_failed = true;
+      std::vector<uint8_t>().swap(t.shadow);
+      BurstLimitOnlineAlert("rollback memory", fmt::format("no memory for the rollback engine ({:.0f} MB) - an online rollback match can't go on",
+                                                           double(s.host.size()) * kPage / 1048576.0));
+      return;
+    }
     // rollback3: the first "before" images of every page come from this copy - taken with the render
     // thread / workers idle and the job pool empty and locked (a copy mid-job gave torn pool images:
     // job pool crash at the very first rewind, g13)
@@ -3877,7 +4149,18 @@ void TrkFrameA(rex::memory::Memory* m, PPCContext& ctx, uint8_t* base) {
     {
       PoolHold hold(m);
       for (uint32_t g : t.gp) rb2_dirty[g] = 0;  // before the copy: a write during it stays marked
-      for (size_t i = 0; i < s.host.size(); ++i) std::memcpy(t.shadow.data() + i * kPage, s.host[i], kPage);
+      std::atomic<size_t> next{0};
+      auto copy = [&] {
+        for (size_t a; (a = next.fetch_add(1024)) < s.host.size();)
+          for (size_t i = a; i < std::min(a + 1024, s.host.size()); ++i) std::memcpy(t.shadow.data() + i * kPage, s.host[i], kPage);
+      };
+      std::vector<std::thread> helpers;
+      try {
+        for (unsigned i = 0; i < std::clamp(std::thread::hardware_concurrency() / 2, 1u, 4u) - 1; ++i) helpers.emplace_back(copy);
+      } catch (const std::system_error&) {  // no thread to be had: this one does it all
+      }
+      copy();
+      for (std::thread& h : helpers) h.join();
     }
     t.ever_main.assign(s.host.size(), 0);
     t.last_fgn.assign(s.host.size(), INT32_MIN);
@@ -3888,7 +4171,8 @@ void TrkFrameA(rex::memory::Memory* m, PPCContext& ctx, uint8_t* base) {
     g_cur_frame_for_hook.store(0);
     s.battle = battle;
     s.active = true;
-    Log(fmt::format("track: on, {} pages ({:.1f} MB) tracked", s.host.size(), double(t.shadow.size()) / 1048576.0));
+    Log(fmt::format("track: on, {} pages ({:.1f} MB) tracked; set up in {:.0f} ms (page scan {:.0f})", s.host.size(),
+                    double(t.shadow.size()) / 1048576.0, Ms(setup_start, Clock::now()), scan_ms));
     if (REXCVAR_GET(rb2_watch)) {  // fighter 0's +0x50..+0x90 (its facing and position)
       const uint32_t entry = U32(m, 0x84239C10);
       const uint32_t fighter = Committed(m, entry + 44, 4) ? U32(m, entry + 44) : 0;
@@ -3942,7 +4226,7 @@ void TrkFrameA(rex::memory::Memory* m, PPCContext& ctx, uint8_t* base) {
   if (!was) cri::Reset();  // no record from before the pause can be matched
   if (REXCVAR_GET(rb2_fx_audit) > 0) FxAudit(m, "live", s.frame, -1);  // R34 diagnostics: the lists as the last live frame left them
   BurstLimitRb2HeapAudit(m, "live frame start", s.frame, -1);  // R39 (rb2_heap_audit)
-  if (s.frame % 600 == 0) CacheThreadIds();  // for the raw hang dump (new guest threads)
+  if (s.frame % 600 == 0) g_cache_threads.store(true);  // for the raw hang dump (new guest threads)
   if (s.frame % 1800 == 0) {
     Log(fmt::format("track: heartbeat frame {}, {} rewinds, fight state {} same / {} differ; refused: busy workers / resource cache {}, across a new thread {} ({} threads made, last start {:08X}); resource cache calls main {} other {}, frames marked {}; alias pages written untracked A {} C {} E {} (with a tracked alias {} / {} / {}), tracked alias pairs dirty together {}; lost-mark blocks kept {}",
                     s.frame, t.rewinds, t.fp_same, t.fp_differ, t.refused_noisy, t.refused_thread, g_threads_created.load(), g_thread_last_start.load(),
@@ -3959,6 +4243,7 @@ void TrkFrameA(rex::memory::Memory* m, PPCContext& ctx, uint8_t* base) {
   // frame's log, so the render thread and every worker are idle BEFORE the log too (rollback2 waited only
   // after it: a frame logged with job workers mid-write was then restored half-written - on1's job pool crash).
   if (BurstLimitRollback2Online()) BurstLimitOnlinePeekInbox();  // v0.8.1 R19: what arrived since the last tick
+  if (BurstLimitRollback2Online()) WaitForInputs();
   const bool pending = (REXCVAR_GET(rb2_loop) > 0 || BurstLimitRollback2Online()) && BurstLimitRb2LoopPeekRewind() >= 0;
   if ((due || pending) && REXCVAR_GET(rb2_rewind_sleep) > 0)  // test: give the draw worker time to finish its frame
     std::this_thread::sleep_for(std::chrono::milliseconds(REXCVAR_GET(rb2_rewind_sleep)));
@@ -3974,6 +4259,7 @@ void TrkFrameA(rex::memory::Memory* m, PPCContext& ctx, uint8_t* base) {
   if (s.frame < REXCVAR_GET(rb2_pool_trace)) PoolTrace(m, "live-log", s.frame);
   TrkEndFrame(s.frame - 1, was);
   t.blobs[s.frame % kRing] = FpBlob(m);
+  g_game_rng_at[s.frame % kRing] = U32(m, 0x84140EDCu);
   t.cosmetic[s.frame % kRing] = g_cosmetic_main;
   if (REXCVAR_GET(rb2_stack) > 0) {  // what the frame finds below its stack pointer (leftovers it may read)
     const uint32_t size = uint32_t(REXCVAR_GET(rb2_stack));
@@ -4094,6 +4380,7 @@ void TrkFrameA(rex::memory::Memory* m, PPCContext& ctx, uint8_t* base) {
         BurstLimitOnlineAlert("rewind refused", fmt::format("too deep: engine frame {} to {} (depth {})", s.frame, to, n));
       }
     }
+    if (REXCVAR_GET(rb2_loop) > 0 && s.frame % 2400 == 0 && s.frame) BurstLimitFeelReport("loopback");
     if (s.frame % 600 == 0 && s.frame) {
       Log(fmt::format("loop: frame {}: {} rollbacks (through cinematic frames {}, render loop parked {} / timed out {}, park wait {:.2f} ms avg / {:.1f} peak), avg depth {:.2f}, max {}, too deep {}, refused (settling) {}, cost {:.2f} ms avg / {:.2f} peak; {}",
                       s.frame, t.online_rewinds, g_cine_rewinds, g_park_ok.load(), g_park_timeouts.load(), g_park_wait_ms_sum / std::max<int64_t>(g_park_ok.load() + g_park_timeouts.load(), 1), g_park_wait_ms_peak, double(t.online_depth_sum) / std::max<int64_t>(t.online_rewinds, 1),
@@ -4269,8 +4556,23 @@ bool BurstLimitRb2Scheduler() {
 REXCVAR_DEFINE_BOOL(rb2_pace, true, "Patches",
                     "Online rollback: the main loop keeps an absolute 60 Hz schedule while the rollback engine tracks "
                     "(rollback work no longer slows the fight down); off = v0.8.0 behaviour");
+// v0.8.6 (rb2_pace_phase): a rewind may only touch memory while the render loop stands at its loop head, and it
+// comes there once per display frame. The main loop's start had any phase to it, so every rollback waited 0-17 ms
+// (8 on average), finished after the next head and showed as a repeated picture and then a skipped one. The schedule
+// now slides (rb2_pace_slew_us per frame at most) until a frame starts rb2_pace_lead_us before the render loop's head:
+// the wait is short, and the whole display frame after it is there for the rewind.
+REXCVAR_DEFINE_BOOL(rb2_pace_phase, true, "Patches", "Online rollback: the fight's frames start just before the render loop's turn (short rollback waits, even pictures)");
+REXCVAR_DEFINE_INT32(rb2_pace_lead_us, 2000, "Debug", "Online rollback: how long before the render loop's head a frame starts (microseconds)");
+REXCVAR_DEFINE_INT32(rb2_pace_slew_us, 150, "Debug", "Online rollback: how far the schedule may slide per frame (microseconds)");
+extern std::atomic<int64_t> g_render_head_ns, g_render_turn_ns;
+extern std::atomic<bool> g_phase_locked;
+extern std::atomic<uint64_t> g_frame_decided, g_frames_ready, g_head_waits, g_head_waits_vain;
 REX_EXTERN(__imp__sub_82218950);
 namespace pace {
+double phase_err_sum_ms = 0, phase_err_peak_ms = 0;
+uint64_t phase_frames = 0, phase_locked = 0, phase_waits = 0;
+int64_t frame_start = 0;  // steady clock, ns
+double phase_wait_ms = 0;
 bool on = false;
 int64_t next_due = 0;  // steady clock, ns
 uint64_t frames = 0, shortened = 0, resets = 0, floor_hits = 0;
@@ -4279,23 +4581,42 @@ constexpr int64_t kPeriod = 16'666'667;
 constexpr int64_t kFloor = 4'000'000;
 }  // namespace pace
 std::string BurstLimitRb2PaceStats() {
-  return fmt::format("pace: frames {} shortened {} (avg {:.2f} ms), at the 4 ms floor {}, debt max {:.1f} ms, resets {}", pace::frames,
+  return fmt::format("pace: frames {} shortened {} (avg {:.2f} ms), at the 4 ms floor {}, debt max {:.1f} ms, resets {} | phase to the render loop: off by {:.2f} ms avg, within 1 ms {} of {}, waited for its head {} times ({:.2f} ms avg), it waited for a frame {} times (in vain {})", pace::frames,
                      pace::shortened, pace::short_sum_ms / std::max<uint64_t>(pace::shortened, 1), pace::floor_hits, pace::debt_max_ms,
-                     pace::resets);
+                     pace::resets, pace::phase_err_sum_ms / std::max<uint64_t>(pace::phase_frames, 1), pace::phase_locked, pace::phase_frames, pace::phase_waits,
+                     pace::phase_wait_ms / std::max<uint64_t>(pace::phase_waits, 1), g_head_waits.load(), g_head_waits_vain.load());
 }
 extern "C" REX_FUNC(sub_82218950) {
   if (uint32_t(ctx.lr) != 0x822198BCu || g_in_resim) {  // a resimulated frame's call: as before (the live call re-arms)
     __imp__sub_82218950(ctx, base);
     return;
   }
+  g_frame_decided.store(g_frames_ready.load(std::memory_order_relaxed) + 1, std::memory_order_release);
   const bool tracking = REXCVAR_GET(rb2_pace) && Rb2EngineOn() && sync::s.stage == 2 && sync::s.active &&
                         (REXCVAR_GET(rb2_loop) > 0 || BurstLimitRollback2Online());
+  g_phase_locked.store(tracking && REXCVAR_GET(rb2_pace_phase), std::memory_order_release);
   if (!tracking) {
     pace::on = false;
     __imp__sub_82218950(ctx, base);
     return;
   }
-  const int64_t now = std::chrono::duration_cast<std::chrono::nanoseconds>(Clock::now().time_since_epoch()).count();
+  int64_t now = std::chrono::duration_cast<std::chrono::nanoseconds>(Clock::now().time_since_epoch()).count();
+  if (REXCVAR_GET(rb2_pace_phase) && pace::on && pace::frame_start) {
+    // One picture per frame: a frame without a rollback is ready in 2 ms - just before or just after the head, a
+    // toss-up that repeats and skips pictures. It waits for the head it was timed to (a frame with a rollback has seen
+    // it already: the render loop parked there).
+    const int64_t head = g_render_head_ns.load(std::memory_order_acquire), turn = g_render_turn_ns.load(std::memory_order_relaxed);
+    const int64_t next = head + pace::kPeriod;
+    if (head < pace::frame_start && next - now < 4'000'000 && next > now - 2'000'000 && turn > pace::kPeriod - 3'000'000 && turn < pace::kPeriod + 3'000'000) {
+      const int64_t t0 = now, limit = std::max(next, now) + 1'500'000;
+      while (g_render_head_ns.load(std::memory_order_acquire) < pace::frame_start && now < limit) {
+        std::this_thread::yield();
+        now = std::chrono::duration_cast<std::chrono::nanoseconds>(Clock::now().time_since_epoch()).count();
+      }
+      ++pace::phase_waits;
+      pace::phase_wait_ms += double(now - t0) / 1e6;
+    }
+  }
   const uint32_t x = rex::memory::load_and_swap<uint32_t>(base + 0x826DE5F8u);
   const int64_t x_ns = int64_t(x) * 100;
   if (!pace::on) {  // the schedule starts with this frame
@@ -4318,8 +4639,23 @@ extern "C" REX_FUNC(sub_82218950) {
     pace::next_due = now + pace::kPeriod;
     remain = pace::kPeriod;
   }
+  if (REXCVAR_GET(rb2_pace_phase)) {
+    const int64_t head = g_render_head_ns.load(std::memory_order_acquire), turn = g_render_turn_ns.load(std::memory_order_relaxed);
+    if (head && now - head < 2 * pace::kPeriod && turn > pace::kPeriod - 3'000'000 && turn < pace::kPeriod + 3'000'000) {  // it runs at 60 Hz
+      int64_t err = (pace::next_due + int64_t(REXCVAR_GET(rb2_pace_lead_us)) * 1000 - head) % pace::kPeriod;  // > 0: too late
+      if (err > pace::kPeriod / 2) err -= pace::kPeriod;
+      if (err < -pace::kPeriod / 2) err += pace::kPeriod;
+      ++pace::phase_frames;
+      pace::phase_err_sum_ms += std::abs(double(err)) / 1e6;
+      if (std::abs(err) < 1'000'000) ++pace::phase_locked;
+      const int64_t slew = int64_t(std::clamp(REXCVAR_GET(rb2_pace_slew_us), 0, 1000)) * 1000;
+      const int64_t step = std::clamp(err / 8, -slew, slew);
+      pace::next_due -= step;
+      remain -= step;
+    }
+  }
   if (remain < pace::kPeriod) pace::debt_max_ms = std::max(pace::debt_max_ms, double(pace::kFloor - remain) / 1e6);
-  if (remain > x_ns) {  // ahead of the schedule: no credit is kept
+  if (remain > x_ns + 1'000'000) {  // ahead of the schedule: no credit is kept (a slide may add up to a millisecond)
     pace::next_due = now + x_ns;
     remain = x_ns;
   }
@@ -4337,6 +4673,8 @@ extern "C" REX_FUNC(sub_82218950) {
   rex::memory::store_and_swap<uint32_t>(base + 0x826DE5F8u, x);
 }
 void BurstLimitRb2FrameA() {
+  BurstLimitFeelFrameStart();
+  pace::frame_start = std::chrono::duration_cast<std::chrono::nanoseconds>(Clock::now().time_since_epoch()).count();
   if (REXCVAR_GET(rb2_crash_record)) CrashInstall();  // R7: from the first main-loop frame on
   CrashTestTick(true);
   if (!Rb2EngineOn()) {  // a classic (lockstep) match after a rollback one: the stall watch has no frames to time
@@ -4381,16 +4719,53 @@ void BurstLimitRb2Worker() {
 // the frame pacing call (82119D18) to the next loop head it doesn't. g_parked = "outside the scene walk": a rewind
 // waits only until then (not for a whole loop turn), and the loop head holds the thread while a rewind runs.
 REXCVAR_DEFINE_BOOL(rb2_park_safe_window, false, "Debug", "Rollback (rollback3) test: the render loop counts as parked from its frame pacing call to the next loop head (froze the screen: off)");
+void BurstLimitFeelRendered();  // burstlimit_feel.cpp
 void BurstLimitRb2RenderSafe() {
+  BurstLimitFeelRendered();
   if (REXCVAR_GET(rb2_park_safe_window)) sync::g_parked.store(1);
 }
 // round 6 test tool: a hitch of the render loop (every N-th pass of its loop head sleeps M ms) - the game's main
 // thread goes on ticking meanwhile, as it does when the render side stalls on a slow PC (see bl_tex_lag)
+REXCVAR_DEFINE_INT32(rb2_head_wait_us, 5000, "Debug", "Online rollback: how long the render loop waits at its head for a fight frame that is a moment late (microseconds, 0 off)");
+std::atomic<uint64_t> g_frame_decided{0};  // the frame (its number in g_frames_ready) that is past its rewind
+std::atomic<uint64_t> g_frames_ready{0}, g_picture_of_frame{0}, g_head_waits{0}, g_head_waits_vain{0};
+std::atomic<bool> g_phase_locked{false};  // the main loop's schedule follows the render loop's (pace)
+// v0.8.6: the time the render loop came to its head (steady clock, ns) and how far the last turn was from 60 Hz
+std::atomic<int64_t> g_render_head_ns{0}, g_render_turn_ns{0};
+void BurstLimitFeelPicture();  // burstlimit_feel.cpp
 REXCVAR_DEFINE_STRING(bl_render_hitch, "", "Debug", "Test: n:ms - every n-th pass of the render loop head sleeps ms milliseconds");
 void BurstLimitRb2RenderPark() {
   using namespace sync;
   t_role = "render loop";
   CrashTestTick(false);
+  {
+    const int64_t head = std::chrono::duration_cast<std::chrono::nanoseconds>(Clock::now().time_since_epoch()).count();
+    g_render_turn_ns.store(head - g_render_head_ns.load(std::memory_order_relaxed), std::memory_order_relaxed);
+    g_render_head_ns.store(head, std::memory_order_release);
+  }
+  struct Leave {
+    ~Leave() {
+      g_picture_of_frame.store(g_frames_ready.load(std::memory_order_acquire), std::memory_order_relaxed);
+      BurstLimitFeelPicture();
+    }
+  } leave;
+  // v0.8.6: the display's turns are 14-19 ms apart. A head that came a moment before the frame it belongs to went
+  // by, and that frame's rewind stood still for a whole turn; a frame with a deep rollback a moment late for its head was
+  // shown a turn later. The render loop needs 2-3 ms of its turn, so it waits (a few ms at most) until the frame before
+  // it is finished and the next one has either asked for the park or gone on without a rewind.
+  if (const int64_t bound = REXCVAR_GET(rb2_head_wait_us); bound > 0 && g_phase_locked.load(std::memory_order_acquire) && !g_park_req.load()) {
+    const auto t0 = Clock::now();
+    const uint64_t shown = g_picture_of_frame.load(std::memory_order_relaxed);
+    auto wait = [&] {
+      if (g_park_req.load()) return false;
+      const uint64_t ready = g_frames_ready.load(std::memory_order_acquire);
+      return ready == shown || g_frame_decided.load(std::memory_order_acquire) <= ready;
+    };
+    if (wait()) {
+      while (wait() && Ms(t0, Clock::now()) * 1000.0 < double(bound)) std::this_thread::yield();
+      ++(wait() ? g_head_waits_vain : g_head_waits);
+    }
+  }
   {
     static int every = -1, ms = 0;
     static uint64_t pass = 0, hitches = 0;
@@ -5113,7 +5488,11 @@ void PresentMonitor() {
     last_vd = vd;
   }
 }
+void BurstLimitFeelFrame();                 // burstlimit_feel.cpp: what the player sees ([Feel])
+void BurstLimitFeelReport(const char* why);
 void BurstLimitRb2FrameF() {
+  g_frames_ready.fetch_add(1, std::memory_order_release);
+  BurstLimitFeelFrame();
   g_main_frames.fetch_add(1, std::memory_order_relaxed);
   static std::once_flag present_once;
   if (REXCVAR_GET(rb2_present_log)) std::call_once(present_once, [] { std::thread(PresentMonitor).detach(); });
@@ -5323,12 +5702,59 @@ std::string BurstLimitRb2LoopStats() {
                      BurstLimitRb2PaceStats(), filegate::Stats(), loop::held_file, BurstLimitReadyGateStats(), sync::g_fx_ring_hazards,
                      sync::g_fx_ring_hazards_live, sync::g_fx_ring_max_frees, sync::g_fx_ring_min_inuse, sync::g_fx_audit_runs, sync::g_fx_audit_fails, sync::ResAuditStats()) + "; " + BurstLimitRb2HeapStats();
 }
+// Determinism test (nt_hold): a tick in which the input driver waits, as in the online driver sub_8217E100 when the
+// other PC's input is missing: the tick frame stays and the battle gets the hold bit.
+REX_EXTERN(__imp__sub_8217E100);
+REX_EXTERN(sub_82176F68);
+void BurstLimitOnlineHold();
+extern "C" REX_FUNC(sub_8217E100) {
+  if (sync::nt::Seed() > 0 && !rex::net::IsGameSessionOpen()) {
+    auto* m = rex::Runtime::instance()->memory();
+    sync::nt::g_held = m && sync::nt::HoldNow(m);
+    if (sync::nt::g_held) {
+      const uint32_t mgr = U32(m, 0x841B5EA4), task = ctx.r3.u32;
+      rex::memory::store_and_swap<uint32_t>(m->TranslateVirtual<uint8_t*>(mgr + 1588), U32(m, mgr + 1584));
+      // online the task lacks bit 0x20 (sub_8217E8F0): tasks with it sleep while the battle is held (sub_82178410)
+      rex::memory::store_and_swap<uint32_t>(m->TranslateVirtual<uint8_t*>(task + 20), U32(m, task + 20) & ~0x20u);
+      ctx.r3.u64 = 0x40000000u;
+      sub_82176F68(ctx, base);
+      if (sync::nt::g_probe == 0) sync::nt::g_probe = 24;
+      sync::nt::Probe(m, "held");
+      return;
+    }
+    // ... and bit 0x20 is what wakes the offline driver every frame (online: online_fast_tick): back for this tick
+    if (m && ctx.r3.u32 && U32(m, 0x841B5130))
+      rex::memory::store_and_swap<uint32_t>(m->TranslateVirtual<uint8_t*>(ctx.r3.u32 + 20), U32(m, ctx.r3.u32 + 20) | 0x20u);
+  }
+  __imp__sub_8217E100(ctx, base);
+  if (sync::nt::g_probe > 0) sync::nt::Probe(rex::Runtime::instance()->memory(), "after a normal tick");
+}
+// The gameplay generator: its seed (the same in every test run, as online both PCs get one seed) and its users.
+REX_EXTERN(__imp__sub_82123368);
+REX_EXTERN(__imp__sub_82123390);
+extern "C" REX_FUNC(sub_82123368) {
+  if (sync::nt::Seed() > 0 && !rex::net::IsGameSessionOpen()) ctx.r3.u64 = uint32_t(sync::nt::GameSeed());
+  __imp__sub_82123368(ctx, base);
+}
+extern "C" REX_FUNC(sub_82123390) {
+  if (sync::nt::Seed() > 0) sync::nt::NoteGameRng(uint32_t(ctx.lr), 0);
+  __imp__sub_82123390(ctx, base);
+}
 // From the consume (netinput's hook in sub_8217E4E8, offline driver): frame c is about to be consumed.
 void BurstLimitRb2OnConsume(rex::memory::Memory* m, int32_t c) {
   using namespace loop;
+  if (const int seed = sync::nt::Seed(); seed > 0 && REXCVAR_GET(rb2_sync) <= 0 && c >= 0) {  // determinism test, Classic: no engine
+    const uint32_t mgr = U32(m, 0x841B5EA4);
+    if (!mgr) return;
+    sync::nt::Trace(m, c);
+    for (uint32_t p = 0; p < 2; ++p)
+      rex::memory::store_and_swap<uint64_t>(m->TranslateVirtual<uint8_t*>(mgr + p * 784 + (uint32_t(c) % 32) * 24), sync::nt::Word(uint32_t(seed), p, c));
+    sync::nt::Refill(m, c);
+    return;
+  }
   const bool loop_on = REXCVAR_GET(rb2_loop) > 0;  // rb2_stress_pad: only player 1's record / replay and the ki refill
   const bool noeng = REXCVAR_GET(rb2_pad_noengine);  // R40 control: the loopback's inputs with the engine never tracking
-  if (noeng ? c < 0 : ((!loop_on && !REXCVAR_GET(rb2_stress_pad)) || REXCVAR_GET(rb2_sync) <= 0 || sync::s.stage != 2 || !sync::s.active || c < 0)) return;
+  if (noeng ? c < 0 : ((!loop_on && !REXCVAR_GET(rb2_stress_pad) && sync::nt::Seed() <= 0) || REXCVAR_GET(rb2_sync) <= 0 || sync::s.stage != 2 || !sync::s.active || c < 0)) return;
   const uint32_t manager = U32(m, 0x841B5EA4);
   if (!manager) return;
   auto slot = [&](int p) { return manager + uint32_t(p) * 784 + (uint32_t(c) % 32) * 24; };
@@ -5337,6 +5763,12 @@ void BurstLimitRb2OnConsume(rex::memory::Memory* m, int32_t c) {
   auto store64 = [&](uint32_t a, uint64_t v) { rex::memory::store_and_swap<uint64_t>(m->TranslateVirtual<uint8_t*>(a), v); };
   const bool resim = g_in_resim;
   ++consumes;
+  if (const int seed = sync::nt::Seed(); seed > 0) {  // determinism test (v0.8.6): both players' scripted words
+    store64(slot(0), sync::nt::Word(uint32_t(seed), 0, c));
+    store64(slot(1), sync::nt::Word(uint32_t(seed), 1, c));
+    sync::nt::Refill(m, c);
+    return;
+  }
   if ((REXCVAR_GET(rb2_loop_tr) > 0 || REXCVAR_GET(rb2_loop_ult) > 0) && c % 30 == 0 && U32(m, 0x841B5228) == 2) {  // both fighters: full ki (live and resim alike)
     for (int i = 0; i < 2; ++i) {
       const uint32_t player = U32(m, 0x84239C10 + 4 * i);
@@ -5930,6 +6362,7 @@ bool Rb2EngineOn() { return REXCVAR_GET(rb2_sync) > 0 || BurstLimitRollback2Onli
 // ---- API for the online input path (burstlimit_netinput.cpp) ----
 bool BurstLimitRb2Active() { return Rb2EngineOn() && sync::s.stage == 2 && sync::s.active; }
 bool BurstLimitRb2InResim() { return g_in_resim; }
+bool BurstLimitRb2NoMemory() { return sync::g_shadow_failed; }
 // R40 diagnostics: an effect script reached a sync point (sub_8214E560 -> sub_82292328, lr 8214E5B4) in a live frame
 void BurstLimitRb2NoteFxSync() {
   if (g_in_resim) return;
@@ -6214,11 +6647,13 @@ int EngineStateRaw(char* out, int cap) {
 // v0.8.1 (settings_epoch < 81): "4" became "auto". v0.8.2 (settings_epoch < 82): ANY fixed number (2-8) becomes
 // "auto" once - a player's v0.8.1 log showed "delay 6 frames" in every match (100 ms of input lag with rollback; the
 // host's value is used by both PCs). A number chosen after the migration stays; "off" is never touched.
-REXCVAR_DEFINE_INT32(settings_epoch, 0, "Internal", "Settings migration marker (82 = v0.8.2); not a setting");
+// settings_epoch < 86: once more - v0.8.2 to v0.8.5 saved the HOST's delay into the guest's toml when anything was
+// saved during a session, and that can't be told apart from a number the player chose.
+REXCVAR_DEFINE_INT32(settings_epoch, 0, "Internal", "Settings migration marker (86 = v0.8.6); not a setting");
 REXCVAR_DECLARE(std::string, online_input_delay);
 void BurstLimitSettingsMigrate(const std::filesystem::path& config_path) {
   const int32_t epoch = REXCVAR_GET(settings_epoch);
-  if (epoch >= 82) return;
+  if (epoch >= 86) return;
   // review L4: only the toml's value is migrated - a number given on the command line (a shortcut, a launcher) wins
   // over the toml for this start and must neither be overridden nor turned into a saved "auto"
   const rex::cvar::Source delay_src = rex::cvar::GetFlagSource("online_input_delay");
@@ -6229,12 +6664,12 @@ void BurstLimitSettingsMigrate(const std::filesystem::path& config_path) {
   const std::string delay = REXCVAR_GET(online_input_delay);
   if (delay != "auto" && delay != "off") {
     rex::cvar::SetFlagByName("online_input_delay", "auto");
-    REXLOG_WARN("[Settings] online_input_delay {} -> auto (v0.8.2, once; settings_epoch was {}): a fixed delay is input lag with "
+    REXLOG_WARN("[Settings] online_input_delay {} -> auto (once; settings_epoch was {}): a fixed delay is input lag with "
                 "rollback, auto picks it from the ping", delay, epoch);
   }
-  rex::cvar::SetFlagByName("settings_epoch", "82");
+  rex::cvar::SetFlagByName("settings_epoch", "86");
   if (!config_path.empty()) rex::cvar::SaveConfig(config_path);
-  REXLOG_INFO("[Settings] settings_epoch 82 written");
+  REXLOG_INFO("[Settings] settings_epoch 86 written");
 }
 
 // ---- v0.8.1 R12c: 1 ms timer period ----------------------------------------------------------------

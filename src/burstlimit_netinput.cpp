@@ -151,6 +151,19 @@ REXCVAR_DEFINE_STRING(online_stats_overlay, "ping", "Online",
                       "Online fights: a small connection line in the bottom left corner - off, ping (netcode, ping, "
                       "input delay) or full (also how many frames the fight runs ahead of the other player's inputs)");
 REXCVAR_DEFINE_BOOL(online_stats_overlay_test, false, "Debug", "Testing: the connection line is drawn all the time (offline too)");
+// v0.8.6: a rewind replays the ticks the live run HELD as held ticks. Before, a re-simulated tick consumed
+// whenever the input was known by then, so the fight's clock came out of a rewind ahead of the picture before it (the
+// fighters skip forward), the fight then stood still until the other PC caught up, and every tick time sync had
+// waited was won back - the PC running ahead stayed ahead.
+REXCVAR_DEFINE_INT32(online_rollback_auto_frames, 2, "Patches",
+                     "Online rollback, input delay Auto: the frames of the ping that rollbacks cover; the rest becomes delay, up "
+                     "to online_rollback_auto_max (6 = v0.8.5)");
+REXCVAR_DEFINE_INT32(online_rollback_auto_max, 4, "Patches",
+                     "Online rollback, input delay Auto: the most frames of delay used to keep rollbacks short (a ping over "
+                     "~240 ms still gets what the prediction limit needs)");
+REXCVAR_DEFINE_BOOL(online_rollback_keep_holds, true, "Patches",
+                    "Online rollback: a rewind repeats the ticks the fight waited in (off = v0.8.5: it runs through them and "
+                    "comes out ahead)");
 REXCVAR_DEFINE_BOOL(online_time_sync, true, "Patches", "Online rollback: the PC running ahead waits a tick now and then (time sync)");
 REXCVAR_DEFINE_BOOL(online_hash_log, false, "Debug", "Online: log every consumed frame's desync hash (diagnostics)");
 REXCVAR_DEFINE_BOOL(online_desync_dump, true, "Debug", "Online rollback diagnostics (on by default since v0.8.1: 28 KB copied per consumed frame): keep the battle / player / fighter objects of the last 64 consumed frames and write them to <log_file>.desync.bin when a desync is found or reported");
@@ -167,6 +180,7 @@ bool BurstLimitOnlineRulesOnSide(uint8_t kind, const uint8_t* body, size_t size)
 void BurstLimitOnlineDelayNotice(const std::string& text, double seconds);
 // burstlimit_slots.cpp: the online pick exchange (kind 19).
 bool BurstLimitSlotsOnSide(uint8_t kind, const uint8_t* body, size_t size);
+bool BurstLimitAgreeOnSide(uint8_t kind, const uint8_t* body, size_t size);  // burstlimit_agree.cpp
 // burstlimit_online.cpp: a line in the online notice area.
 void BurstLimitOnlineGameNotice(const std::string& text, double seconds);
 void BurstLimitOnlineAlert(const char* kind, const std::string& text);  // burstlimit_online.cpp (v0.8.1 R8)
@@ -176,6 +190,7 @@ void BurstLimitRb2OnConsume(rex::memory::Memory* memory, int32_t frame);
 bool BurstLimitRb2Active();
 void BurstLimitRb2NewMatch();  // burstlimit_rb2.cpp (R17)
 bool BurstLimitRb2InResim();
+bool BurstLimitRb2NoMemory();
 std::string BurstLimitDiagPath(const char* exe_name, const char* suffix);  // burstlimit_rb2.cpp (review L5)
 void BurstLimitRb2NoteHostStore(uint32_t a, uint32_t n);
 int64_t BurstLimitRb2CurrentFrame();
@@ -244,6 +259,9 @@ constexpr uint32_t kPlayerFighter = 44;
 constexpr uint32_t kFighterPosition = 0x90;
 constexpr uint32_t kFighterAction = 0x750;
 constexpr uint32_t kFighterKi = 1244;
+constexpr uint32_t kFighterHealth = 1236;
+constexpr uint32_t kGameplayRandom = 0x84140EDC;
+constexpr uint32_t kBattlePhase = 0x841B5228;
 
 // The side-channel frame: [u8 version][u8 player][u8 count][u8 flags: bit 0 hash, bit 1 desync, bits 2-7 rollback
 // time sync = average prediction depth in quarter frames]
@@ -371,6 +389,7 @@ struct Inbox {
   int32_t sender_frame = 0;
   uint8_t remote_pred4 = 0;  // the other PC's average prediction depth in quarter frames (time sync)
   bool remote_desync = false;  // the other PC found a desync
+  std::vector<std::array<uint32_t, 17>> states;  // the other PC's state frames (kSideState)
   uint8_t sender_delay = 0;
   bool peer_live = false;
   uint8_t peer_target = 0;
@@ -379,9 +398,19 @@ struct Inbox {
   uint64_t bad = 0;
 } g_inbox;
 
+constexpr uint8_t kGameSideState = rex::net::online::kGameSideKindFirst + 5;  // see kSideState
 void OnGameSide(uint8_t kind, const uint8_t* body, size_t size) {
   if (BurstLimitFormsOnSide(kind, body, size) || BurstLimitOnlineRulesOnSide(kind, body, size) ||
-      BurstLimitSlotsOnSide(kind, body, size)) {
+      BurstLimitSlotsOnSide(kind, body, size) || BurstLimitAgreeOnSide(kind, body, size)) {
+    return;
+  }
+  if (kind == kGameSideState) {
+    if (size >= 4 + 4 * 17 && body[0] == 1) {
+      std::array<uint32_t, 17> words;
+      for (size_t i = 0; i < words.size(); ++i) words[i] = GetU32(body + 4 + 4 * i);
+      std::lock_guard<std::mutex> lock(g_inbox.mutex);
+      if (g_inbox.states.size() < 32) g_inbox.states.push_back(words);
+    }
     return;
   }
   if (kind != kSideInput || size < kInputHeader || body[0] != kInputVersion) {
@@ -443,7 +472,42 @@ struct HashRecord {
   float position[2][3] = {};
   uint32_t action[2] = {};
   uint32_t ki[2] = {};
+  // not in the hash (its contents are part of the protocol): compared through the state frames below
+  uint32_t hp[2] = {};
+  uint32_t random = 0;  // the gameplay generator (0x84140EDC)
+  uint32_t phase = 0;   // the battle's phase: 1 READY, 2 FIGHT, 3 round end
 };
+
+// State frames (side-channel kind 21): a frame's HashRecord in full, once a
+// second and at a desync, so that both logs name the first field that
+// differs - also HP and the random numbers, which the hash leaves out.
+constexpr uint8_t kSideState = rex::net::online::kGameSideKindFirst + 5;  // 21
+constexpr uint8_t kStateVersion = 1;
+constexpr size_t kStateWords = 17;
+constexpr size_t kStateSize = 4 + 4 * kStateWords;
+constexpr int32_t kStateEvery = 60;
+struct StateFrame {
+  uint32_t words[kStateWords] = {};  // [0] frame, [1] clock, [2..7] / [8..13] per fighter x y z action ki hp, [14] random, [15] phase, [16] hash
+};
+constexpr const char* kStateNames[kStateWords] = {
+    "frame", "battle clock", "P1 x", "P1 y", "P1 z", "P1 action", "P1 ki", "P1 health",
+    "P2 x", "P2 y", "P2 z", "P2 action", "P2 ki", "P2 health", "random numbers", "phase", "hash"};
+StateFrame ToState(const HashRecord& r) {
+  StateFrame s;
+  s.words[0] = uint32_t(r.frame);
+  std::memcpy(&s.words[1], &r.clock, 4);
+  for (int i = 0; i < 2; ++i) {
+    uint32_t* w = s.words + 2 + 6 * i;
+    for (int axis = 0; axis < 3; ++axis) std::memcpy(&w[axis], &r.position[i][axis], 4);
+    w[3] = r.action[i];
+    w[4] = r.ki[i];
+    w[5] = r.hp[i];
+  }
+  s.words[14] = r.random;
+  s.words[15] = r.phase;
+  s.words[16] = r.hash;
+  return s;
+}
 
 struct Match {
   // Latched at the match reset (sub_8217E650).
@@ -472,6 +536,14 @@ struct Match {
   std::array<std::pair<int32_t, uint32_t>, 128> remote_hashes{};
   bool desync_reported = false;
   bool desync_notice = false;  // rollback: the "match ends" notice shown
+  bool desync_early = false;   // the two games differed from the start (first difference before or right at FIGHT)
+  int32_t fight_frame = -1;    // the first input frame of this fight (phase 2)
+  bool ended_by_peer = false;  // the other PC ended the match: a desync, or no memory for the engine there
+  int32_t state_compared = -1; // the last state frame compared (copies are ignored)
+  bool delay_hint = false;     // the "fixed input delay" hint was considered (once per match, at FIGHT)
+  std::vector<StateFrame> remote_states;  // waiting for our own final record of that frame
+  int32_t state_sent = -1;     // the last frame sent as a state frame
+  int state_diffs = 0;         // state frames that differed (logged: the first 5)
   Match() {
     for (auto& h : remote_hashes) {
       h.first = -1;
@@ -542,6 +614,9 @@ struct Match {
   bool dumps_written = false;
   int32_t diag_hold_tick = -1;  // diagnostics: the tick a hold sits at, and for how many hold calls
   int diag_hold_n = 0;
+  std::array<int64_t, 128> live_held = [] { std::array<int64_t, 128> a; a.fill(-1); return a; }();  // engine frames whose live tick held
+  int64_t rb_holds_kept = 0;
+  std::vector<uint8_t> last_packet;  // the last input packet sent (sent again while the fight stands still, below)
   // online_rollback_phase_delay (rollback matches): the fight's delay and the one used outside the fight
   bool auto_phase = false;
   bool auto_delay = false;     // online_input_delay = auto (the host picks the delay from the ping)
@@ -617,6 +692,7 @@ void ResetMatchLocked(Match& m) {
   std::lock_guard<std::mutex> lock(g_inbox.mutex);
   g_inbox.entries.clear();
   g_inbox.hashes.clear();
+  g_inbox.states.clear();
   g_inbox.has_ack = false;
   g_inbox.remote_desync = false;
   g_inbox.peer_live = false;
@@ -698,11 +774,14 @@ bool ComputeHash(rex::memory::Memory* memory, int32_t frame, HashRecord* out) {
     }
     record.action[i] = LoadU32(memory, fighter + kFighterAction);
     record.ki[i] = LoadU32(memory, fighter + kFighterKi);
+    record.hp[i] = LoadU32(memory, fighter + kFighterHealth);
     h = Mix(h, record.action[i]);
     h = Mix(h, record.ki[i]);
     fighters_hash ^= h;
   }
   record.hash = Mix(Mix(2166136261u, FloatBits(record.clock)), fighters_hash);
+  record.random = LoadU32(memory, kGameplayRandom);
+  record.phase = LoadU32(memory, kBattlePhase);
   *out = record;
   return true;
 }
@@ -752,6 +831,42 @@ void WriteDumps(Match& m, const char* why) {
   REXLOG_WARN("[OnlineDesync] {} frames of state written to {} ({})", n, path, why);
 }
 
+void SendState(const HashRecord& record, int copies) {
+  const StateFrame s = ToState(record);
+  uint8_t body[kStateSize] = {kStateVersion};
+  for (size_t i = 0; i < kStateWords; ++i) PutU32(body + 4 + 4 * i, s.words[i]);
+  rex::net::online::SendGameSide(kSideState, body, sizeof(body), copies);
+}
+
+// The other PC's state frames against our own final record of the same frame.
+void CompareStates(Match& m, int32_t newest_final) {
+  for (size_t i = 0; i < m.remote_states.size();) {
+    const StateFrame& theirs = m.remote_states[i];
+    const int32_t frame = int32_t(theirs.words[0]);
+    if (frame > newest_final && frame - newest_final < 600) {
+      ++i;
+      continue;
+    }
+    const HashRecord& local = m.local_hashes[uint32_t(frame) % m.local_hashes.size()];
+    if (frame >= 0 && local.frame == frame && frame != m.state_compared) {
+      m.state_compared = frame;
+      const StateFrame mine = ToState(local);
+      std::string text, first;
+      for (size_t k = 1; k + 1 < kStateWords; ++k) {
+        if (mine.words[k] == theirs.words[k]) continue;
+        if (first.empty()) first = kStateNames[k];
+        text += fmt::format(" {} {:08X} / {:08X};", kStateNames[k], mine.words[k], theirs.words[k]);
+      }
+      if (!text.empty() && ++m.state_diffs <= 5) {
+        REXLOG_WARN("[OnlineDesync] state at input frame {} (phase {}), here / there:{}", frame, local.phase, text);
+        BurstLimitOnlineAlert("state differs", fmt::format("first field: {} (input frame {}, {})", first, frame,
+                                                           local.phase < 2 ? "before FIGHT" : "in the fight"));
+      }
+    }
+    m.remote_states.erase(m.remote_states.begin() + ptrdiff_t(i));
+  }
+}
+
 void CompareHash(Match& m, int32_t frame) {
   const HashRecord& local = m.local_hashes[uint32_t(frame) % m.local_hashes.size()];
   const auto& remote = m.remote_hashes[uint32_t(frame) % m.remote_hashes.size()];
@@ -767,7 +882,13 @@ void CompareHash(Match& m, int32_t frame) {
   ++m.total.hash_bad;
   if (!m.desync_reported) {
     m.desync_reported = true;
-    BurstLimitOnlineAlert("desync", "the two games no longer match (found here)");
+    // a wrong start form, mod or setting shows in the hash when the fighters get their ki, on FIGHT's first frame
+    m.desync_early = local.phase < 2 || (m.fight_frame >= 0 && frame - m.fight_frame < 30);
+    SendState(local, 3);
+    BurstLimitOnlineAlert("desync", fmt::format("the two games no longer match (found here, {})",
+                                                m.desync_early ? "from the start" : "in the fight"));
+    if (!RollbackMatch())
+      BurstLimitOnlineGameNotice("Desync: the two games no longer show the same fight - leave and start a new match", 12.0);
     WriteDumps(m, "found here");
     if (RollbackMatch())
       REXLOG_WARN("[OnlineDesync] rollback stops for the rest of this match (lockstep from here)");
@@ -844,6 +965,16 @@ std::string DelayLine(int delay) {
 // Every driver tick, before this tick's consume: the local presses, the other
 // PC's request, starting the changes that are due, and what the consume is to
 // deliver. `peer_*` come from the last packets.
+// Rollback, input delay Auto: the fight's delay from the frames an input needs to arrive. v0.8.2 - v0.8.5 used 2 up to a
+// ping of 240 ms, so at 160 ms every wrong guess was put right 4 frames later. MEASURED (two PCs' worth of dense play at
+// 164 ms, both sides): delay 2 / 3 / 4 / 6 = the other fighter visibly jumps 97+72 / 65+79 / 43+48 / 1 times a round,
+// another action pops in 178 / 174 / 135 / 3 times, the fight waits in 2.3 / 2.0 / 0.5 / 0 % of its ticks.
+// 55 and 90 ms: 2 (as before), 130 ms: 3, 160 ms and more: 4.
+int RollbackAutoDelay(int latency_frames) {
+  const int smooth = std::min(latency_frames - REXCVAR_GET(online_rollback_auto_frames), REXCVAR_GET(online_rollback_auto_max));
+  return std::clamp(std::max(smooth, latency_frames - 6), 2, kLiveMaxDelay);
+}
+
 void LiveDelayTick(Match& m, rex::memory::Memory* memory, uint32_t manager, int32_t frame,
                    bool same_match, bool peer_live, int peer_target, int32_t peer_effective) {
   if (!m.live_local) {
@@ -906,6 +1037,23 @@ void LiveDelayTick(Match& m, rex::memory::Memory* memory, uint32_t manager, int3
     }
   }
 
+  // A fixed delay well above what this connection needs is only input lag, for both players (the host's counts):
+  // said once, at FIGHT.
+  if (!m.delay_hint && !m.auto_delay && Readable(memory, kBattlePhase, 4) && LoadU32(memory, kBattlePhase) == 2) {
+    if (const uint32_t rtt = rex::net::online::PeerRttMs(); rtt > 0) {
+      m.delay_hint = true;
+      const int latency_frames = int((rtt / 2 + 12) / 16.667) + 1;
+      const int automatic = m.rollback_match ? RollbackAutoDelay(latency_frames)
+                                             : std::clamp(latency_frames, kLiveMinDelay, kLiveMaxDelay);
+      if (m.fight_delay >= automatic + 2) {
+        BurstLimitOnlineAlert("fixed delay", fmt::format("the host's input delay is fixed at {} frames, auto would use {} (ping {} ms)",
+                                                         m.fight_delay, automatic, rtt));
+        BurstLimitOnlineGameNotice(fmt::format("Input delay is fixed at {} frames by the host - Auto would use {} here (host's Settings)",
+                                               m.fight_delay, automatic), 6.0);
+      }
+    }
+  }
+
   // Rollback matches (online_rollback_phase_delay): the host asks for the ping delay outside the fight and for the
   // fight delay from 90 ticks into READY? (done before FIGHT!: kLiveLeadFrames + the delay < 90), never while the
   // fight runs or within 60 ticks after it (the rollback engine maps frames with a fixed delay and drains 30).
@@ -927,9 +1075,9 @@ void LiveDelayTick(Match& m, rex::memory::Memory* memory, uint32_t manager, int3
     const uint32_t rtt = rex::net::online::PeerRttMs();
     // frames the other PC's input needs to arrive (one way + 12 ms of jitter margin)
     const int latency_frames = int((rtt / 2 + 12) / 16.667) + 1;
-    // "auto": the fight delay keeps a rollback within ~7 frames (2 up to ~100 ms one way)
+    // "auto": see RollbackAutoDelay
     const int fight = !m.rollback_match ? std::clamp(latency_frames, kLiveMinDelay, kLiveMaxDelay)  // lockstep: all of it
-                      : m.auto_delay ? std::clamp(latency_frames - 6, 2, kLiveMaxDelay) : m.fight_delay;
+                      : m.auto_delay ? RollbackAutoDelay(latency_frames) : m.fight_delay;
     const int phase_delay = m.auto_phase ? std::clamp(latency_frames, fight, kLiveMaxDelay) : fight;
     int want = phase_delay;
     // READY? lasts 180 ticks; the fight delay is asked for at READY? + online_rollback_ready_switch (was 90: the rest of
@@ -1673,10 +1821,10 @@ void BurstLimitOnlineBeforeConsume() {
     }
   }
   if (!resim) {  // test (online_test_slow = <from tick>:<ticks>:<ms>): this PC's frame rate drops for a while
-    static int slow_from = -2, slow_n = 0, slow_ms = 0;
-    if (slow_from == -2) {
-      slow_from = -1;
-      const std::string v = REXCVAR_GET(online_test_slow);
+    static int slow_from = -1, slow_n = 0, slow_ms = 0;
+    static std::string slow_set;
+    if (const std::string v = REXCVAR_GET(online_test_slow); v != slow_set) {
+      slow_set = v;
       if (std::sscanf(v.c_str(), "%d:%d:%d", &slow_from, &slow_n, &slow_ms) != 3) slow_from = -1;
     }
     if (slow_from >= 0 && frame >= slow_from && frame < slow_from + slow_n && slow_ms > 0)
@@ -1719,6 +1867,15 @@ void BurstLimitOnlineBeforeConsume() {
     }
     if (REXCVAR_GET(online_record_first_pack)) RecordFirstPacks(m, memory, manager, frame, "resim");
     if (REXCVAR_GET(online_record_first_pack)) RepairLocalHoles(m, memory, manager, consume, frame - 1);
+    if (REXCVAR_GET(online_rollback_keep_holds) && m.local_player >= 0 && consume >= 0) {
+      const int64_t e = BurstLimitRb2CurrentFrame();
+      if (e >= 0 && m.live_held[size_t(e) % m.live_held.size()] == e) {  // the live run waited in this tick: wait again
+        const uint32_t slot = manager + uint32_t(1 - m.local_player) * kPlayerBlock + (uint32_t(consume) % kRingSlots) * kSlotSize;
+        if (LoadS32(memory, slot + kSlotFrame) == consume) StoreU32(memory, slot + kSlotFrame, 0xFFFFFFFFu);
+        ++m.rb_holds_kept;
+        return;
+      }
+    }
     RollbackRemoteLocked(m, memory, manager, consume);
     return;
   }
@@ -1822,6 +1979,12 @@ void BurstLimitOnlineBeforeConsume() {
   {
     std::lock_guard<std::mutex> inbox_lock(g_inbox.mutex);
     entries.swap(g_inbox.entries);
+    for (const auto& words : g_inbox.states) {
+      StateFrame s;
+      std::copy(words.begin(), words.end(), s.words);
+      if (m.remote_states.size() < 64) m.remote_states.push_back(s);
+    }
+    g_inbox.states.clear();
     hashes.swap(g_inbox.hashes);
     has_ack = g_inbox.has_ack;
     remote_ack = g_inbox.ack;
@@ -1829,8 +1992,10 @@ void BurstLimitOnlineBeforeConsume() {
     m.remote_pred_avg = g_inbox.remote_pred4 / 4.0f;
     if (g_inbox.remote_desync && !m.desync_reported && rollback) {
       m.desync_reported = true;
-      BurstLimitOnlineAlert("desync", "the two games no longer match (found by the other PC)");
-      REXLOG_WARN("[OnlineDesync] the other PC found a desync at its frame {} - this match ends", g_inbox.sender_frame);
+      m.ended_by_peer = true;
+      BurstLimitOnlineAlert("desync", "the other PC ended the match (a desync found there, or no memory for rollback there)");
+      REXLOG_WARN("[OnlineDesync] the other PC ends the match at its frame {} (a desync found there, or no memory for rollback there: "
+                  "its log says which)", g_inbox.sender_frame);
       WriteDumps(m, "reported by the other PC");
     }
     packets = g_inbox.packets;
@@ -1930,6 +2095,17 @@ void BurstLimitOnlineBeforeConsume() {
     }
   }
 
+  if (m.desync_check) {
+    const int32_t newest_final = rollback ? consume - kHashSettleFrames : m.last_hashed;
+    if (newest_final >= 0) CompareStates(m, newest_final);
+    const int32_t f = newest_final / kStateEvery * kStateEvery;
+    if (newest_final > 0 && f > m.state_sent) {
+      const HashRecord& local = m.local_hashes[uint32_t(f) % m.local_hashes.size()];
+      if (local.frame == f) SendState(local, 1);
+      m.state_sent = f;
+    }
+  }
+
   // 3. Send what the other PC hasn't confirmed (always at least the newest).
   if (m.local_player < 0 || m.newest_local < 0) {
     return;
@@ -1937,11 +2113,21 @@ void BurstLimitOnlineBeforeConsume() {
   // Rollback and a confirmed desync (here or on the other PC): the two games no longer agree and can't be put
   // back together - the match ends on both: no more inputs go out (only the flag), both fights wait, and the
   // game's own "connection lost" ends the session; a notice says why.
-  const bool ending = rollback && m.desync_reported && REXCVAR_GET(online_desync_end);
+  // The same without the engine's memory on this PC, from FIGHT on: it can't follow the other PC's rewinds.
+  const bool no_engine = m.online && RollbackMatch() && m.fight_frame >= 0 && BurstLimitRb2NoMemory();
+  const bool ending = no_engine || (rollback && m.desync_reported && REXCVAR_GET(online_desync_end));
+  if (no_engine && !m.desync_notice) {
+    m.desync_notice = true;
+    REXLOG_WARN("[OnlineInput] no memory for the rollback engine: the match ends (inputs stop; the game leaves the session by itself)");
+    BurstLimitOnlineGameNotice("Not enough free memory for Rollback: this match has to end. Restart the game, or use Classic netcode", 12.0);
+    rex::net::online::BlockGameTraffic(true);
+  }
   if (ending && !m.desync_notice) {
     m.desync_notice = true;
     REXLOG_WARN("[OnlineDesync] the match ends (inputs stop; the game leaves the session by itself)");
-    BurstLimitOnlineGameNotice("Desync: the two games no longer match - this match has to end", 12.0);
+    BurstLimitOnlineGameNotice(m.ended_by_peer ? "The other PC ended this match (desync, or not enough memory for Rollback there)"
+                               : m.desync_early ? "Desync: the two games differed from the start (start form, mods or settings) - this match has to end"
+                                              : "Desync: the two games no longer match - this match has to end", 12.0);
     // on40: with only the inputs stopped the game's own traffic kept the session up - both fights crawled on
     // with frozen remote inputs to a time-out and stalled there. Dropping the game's own datagrams too makes
     // its session layer see a lost connection (the side channel, with the desync flag, still works).
@@ -2029,6 +2215,7 @@ void BurstLimitOnlineBeforeConsume() {
   static uint32_t send_seq = 0;
   if (++send_seq == 0) ++send_seq;
   PutU32(&packet[kInputHeader + size_t(written) * kInputEntry], send_seq);
+  m.last_packet.assign(packet.data(), packet.data() + kInputHeader + size_t(written) * kInputEntry + 4);
   if (rex::net::online::SendGameSide(kSideInput, packet.data(),
                                      kInputHeader + size_t(written) * kInputEntry + 4, 1)) {
     ++m.window.sent;
@@ -2055,6 +2242,10 @@ void BurstLimitOnlineAfterConsume(PPCRegister& r3) {
   Match& m = g_match;
   ThawLocked(m, memory);
   m.hold_run = 0;
+  if (!BurstLimitRb2InResim()) {  // this engine frame's live tick consumed (engine frame numbers start again in a new fight)
+    const int64_t e = BurstLimitRb2CurrentFrame();
+    if (e >= 0) m.live_held[size_t(e) % m.live_held.size()] = -1;
+  }
   // Rollback, live tick: the local word just consumed must be the command recorded and SENT for that frame. After a
   // resim the game can pack a local frame again after the tick hook (with the pads of that moment) - the forced ring
   // slot is overwritten before the consume (r105_s75: the guest consumed 2008.. for frame 1086, the host had 0 -> the
@@ -2237,6 +2428,8 @@ void BurstLimitOnlineAfterConsume(PPCRegister& r3) {
       ++m.total.hash_changes;
     }
     m.local_hashes[uint32_t(consumed) % m.local_hashes.size()] = record;
+    if (record.phase == 2 && m.fight_frame < 0) m.fight_frame = consumed;
+    if (record.phase == 1) m.fight_frame = -1;  // the next round's READY?
     m.last_hashed = consumed;
     if (REXCVAR_GET(online_desync_dump) && m.rollback_match) CaptureDump(m, memory, consumed);  // review L5: rollback matches only
     const bool rb_on = RollbackMatch();
@@ -2274,6 +2467,10 @@ void BurstLimitOnlineHold() {
   }
   std::lock_guard<std::mutex> lock(g_match_mutex);
   Match& m = g_match;
+  if (RollbackMatch() && BurstLimitRb2Active() && !BurstLimitRb2InResim()) {
+    const int64_t e = BurstLimitRb2CurrentFrame();
+    if (e >= 0) m.live_held[size_t(e) % m.live_held.size()] = e;
+  }
   {  // diagnostics: a long hold says what the tick waits for (on41: both PCs held ~10 s near the round's end,
      // then the game dropped the session)
     const uint32_t mgr = LoadU32(memory, kInputManagerPointer);
@@ -2343,6 +2540,23 @@ int64_t BurstLimitOnlineOldestUnsettled() {
     if (oldest < 0 || p.engine_frame < oldest) oldest = p.engine_frame;
   }
   return oldest;
+}
+
+// How many engine frames back the oldest prediction still waiting for its input is (0: none).
+int BurstLimitOnlineUnsettledDepth() {
+  std::lock_guard<std::mutex> lock(g_match_mutex);
+  const int64_t now = BurstLimitRb2CurrentFrame();
+  int64_t oldest = now;
+  for (const auto& p : g_match.predicted) {
+    if (p.frame < 0 || p.settled || p.engine_frame < now - 64 || p.engine_frame > now) continue;
+    oldest = std::min(oldest, p.engine_frame);
+  }
+  return int(now - oldest);
+}
+// The last input packet once more: the other PC may be waiting for what was in it.
+void BurstLimitOnlineSendAgain() {
+  std::lock_guard<std::mutex> lock(g_match_mutex);
+  if (!g_match.last_packet.empty()) rex::net::online::SendGameSide(kSideInput, g_match.last_packet.data(), g_match.last_packet.size(), 1);
 }
 
 // End of a LIVE frame (engine FrameF hook, never in a resim): any local frame the game packed this frame that the

@@ -23,6 +23,9 @@ set(BURSTLIMIT_SOURCES
     src/burstlimit_buttons.cpp
     src/burstlimit_camera.cpp
     src/burstlimit_cpk.cpp
+    src/burstlimit_agree.cpp
+    src/burstlimit_feel.cpp
+    src/burstlimit_loadwait.cpp
     src/burstlimit_forms.cpp
     src/burstlimit_install.cpp
     src/burstlimit_kicharge.cpp

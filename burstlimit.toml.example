@@ -38,14 +38,14 @@ present_vsync = true
 # Versus > Xbox LIVE Battle > Player Match. Empty online_lobby_url = LAN / Radmin VPN only
 # (scripts\Host_Online.bat / Join_Online.bat).
 online_lobby_url = "wss://burstlimit-lobby.azoxrag2.workers.dev/v1/ws"
-# Your name in online rooms (max 15 characters, printable ASCII). Empty = your Windows user name.
+# Your name in online rooms (max 15 characters, printable ASCII). Empty = "Player".
 online_name = ""
-# Lobby matches: input delay. "auto" (best) = from the ping: Rollback netcode fights at 2 frames,
-# Classic netcode at the ping's delay. A number (2-8) is used as it is. The host's value is used by
+# Lobby matches: input delay. "auto" (best) = from the ping: Rollback netcode fights at 2 to 4
+# frames, Classic netcode at the ping's delay. A number (2-8) is used as it is. The host's value is used by
 # both players. "off" = the game's own timing (online_tick_sleep).
 online_input_delay = "auto"
-# Settings migration marker (v0.8.1 turned an old "4" above into "auto" once, v0.8.2 any fixed number). Not a setting.
-settings_epoch = 82
+# Settings migration marker (v0.8.1 turned an old "4" above into "auto" once, v0.8.2 and v0.8.6 any fixed number). Not a setting.
+settings_epoch = 86
 # Classic netcode: either player can change the delay during a lobby match: Back + D-pad up / down,
 # or F6 / F5. false on either PC = it stays as picked.
 online_live_delay = true

@@ -2227,12 +2227,14 @@ void BurstLimitSlotsConfirmUltimate(PPCRegister& r9, PPCRegister& r29) {
 // - its highest and start form: no form above its own max_form;
 // - the Versus rival scenes (drama pieces 1 and 2, written for the base
 //   character): none, when its slot.toml says dramas = "off".
+void BurstLimitAgreeRequest(rex::memory::Memory* memory, uint32_t request);  // burstlimit_agree.cpp
 bool BurstLimitSlotsRequest(PPCRegister& r31) {
   auto* memory = GuestMemory();
   const uint32_t request = r31.u32;
   if (!memory || !request) {
     return false;
   }
+  BurstLimitAgreeRequest(memory, request);  // start forms and room rules, confirmed by both PCs
   if (OnlineLobby()) {
     // Online through the lobby: agree with the other PC on both sides' extra
     // characters first (this waits for its answer).

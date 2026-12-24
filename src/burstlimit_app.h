@@ -885,7 +885,7 @@ class BurstlimitApp : public rex::ReXApp {
          {"8", "8 frames"},
          {"off", "Game default"}},
         "Online (lobby): how many frames your presses wait before they act. Auto is best: with "
-        "Rollback netcode the fight runs at 2 frames and hides the ping by predicting the other "
+        "Rollback netcode the fight runs at 2 to 4 frames and hides the rest of the ping by predicting the other "
         "player; with Classic netcode the delay follows the ping (2 frames ~ 25 ms one way, 4 ~ 55 ms, "
         "6 ~ 90 ms, 8 ~ 120 ms). A fixed number is used as it is, in both netcodes. The host's choice "
         "is used by both players. Game default = the older Online input speed (Radmin / LAN)."));

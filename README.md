@@ -193,7 +193,8 @@ normal Windows program instead of inside an emulator.
   Ranked use Rollback. See [Rollback netcode](#rollback-netcode-beta---since-080). 0.8.1: no slow motion when the
   other player transforms, a steady 60 FPS, crash fixes, a ping / delay line in the corner of online fights.
   0.8.2: stage transitions work again (no more repeating cinematic), an option / room rule to turn them off.
-  0.8.3 - 0.8.5: no netcode changes (Training+ is offline only).
+  0.8.3 - 0.8.5: no netcode changes (Training+ is offline only). 0.8.6: far fewer skips and jumps at a high ping,
+  no refused rewinds after a freeze, and clear messages when a match can't go on.
 - **Smooth online fights** (`online_input_delay`): every frame's input is sent right away over a side channel
   and both PCs run it a fixed number of frames later (2-8, the host's choice), instead of the game's 3-frame
   packs - no slow motion while the ping stays under the delay. The guest takes the host's online settings, every
@@ -605,11 +606,11 @@ lands, advantage = when the defender can act again minus when the attacker can (
 | `patch_60fps` | `false` | Older 60 FPS setting, only used while `frame_rate` is empty. |
 | `online_lobby_url` | *(empty)* | Lobby server WebSocket URL (`wss://.../v1/ws`). The release `burstlimit.toml` sets it to the project's lobby. Empty = LAN / Radmin VPN only. |
 | `online_mode` | `auto` | `auto`: the lobby when `online_lobby_url` is set and `REX_XNET_IP` / `REX_XNET_SEARCH_IP` are not (so `Host_Online.bat` / `Join_Online.bat` keep the old way); `lobby` / `direct` force one. |
-| `online_name` | *(empty)* | Your name in the lobby and in the game (max 15 printable ASCII characters). Empty = the Windows user name. |
+| `online_name` | *(empty)* | Your name in the lobby and in the game (max 15 printable ASCII characters). Empty = "Player". |
 | `online_lobby_connect_early` | `true` | Lobby mode: connect to the lobby in the background as soon as the game starts and stay connected (since 0.7.2). |
 | `online_connect_wait_ms` | `6000` | How long a search or Create Match waits for a lobby connection that is still being made. |
 | `online_frame_rate_cap` | `true` | Online sessions run at 60 FPS whatever `frame_rate` is (both players the same speed). |
-| `online_input_delay` | `auto` | Lobby matches: `auto` (from the ping; rollback fights at 2 frames), input delay in frames (`2`-`8`), or `off` for the game's own timing (`online_tick_sleep`). The host's value is used by both players. 0.8.1 turned an old `"4"` (the default of 0.7.x) into `auto` once; 0.8.2 turns any fixed number into `auto` once (`settings_epoch = 82` marks it done; with rollback a fixed delay is just input lag - you can set a number again afterwards); a value given on the command line is never changed. |
+| `online_input_delay` | `auto` | Lobby matches: `auto` (from the ping; rollback fights at 2 to 4 frames), input delay in frames (`2`-`8`), or `off` for the game's own timing (`online_tick_sleep`). The host's value is used by both players. 0.8.1 turned an old `"4"` (the default of 0.7.x) into `auto` once; 0.8.2 and 0.8.6 turn any fixed number into `auto` once (`settings_epoch = 86` marks it done; 0.8.2 - 0.8.5 could save the host's delay into the guest's settings; with rollback a fixed delay is just input lag - you can set a number again afterwards); a value given on the command line is never changed. |
 | `online_stats_overlay` | `ping` | Online fights: a small line in the bottom left corner with the netcode, the ping and the input delay (yellow above 150 ms, red above 250 ms); `full` also shows how many frames the fight runs ahead of the other player's inputs; `off` = none. F1 > ONLINE > Connection display. |
 | `online_live_delay` | `true` | Lobby matches: either player can change the input delay for both during the match (Back + D-pad up / down, or F6 / F5; `bind_online_delay_up`, `bind_online_delay_down`). Off on either PC = it stays as picked. |
 | `online_rules_host_health/attack/defense`, `online_rules_guest_health/attack/defense`, `online_rules_cutscenes` | `3` / `room` | Player Match rooms you host: the room rules you picked last (Health 1-8 bars, Attack and Defense 1-5, cut-scenes `room` / `on` / `off`), the menu's defaults for the next guest. |
@@ -618,6 +619,7 @@ lands, advantage = when the defender can act again minus when the attacker can (
 | `online_hold_freeze` | `false` | Online: while the fight waits for the other player's input (short waits only), also stop the effect and HUD timers. |
 | `online_redundancy` | `2` | Lobby matches: extra copies of every online datagram, sent `online_redundancy_delays_ms` (`5,12`) after it (`0` = off). |
 | `online_join_timeout_ms` | `9000` | How long joining waits for the connection to the host. |
+| `online_load_wait_s` | `90` | How long a match waits for the other PC while it is still loading (since 0.8.6; `10` = the game's own limit). |
 | `online_ice_port_range` | *(empty)* | Local UDP port range for the direct connection, e.g. `50000-50100` (empty = any). |
 | `online_ice_relay_only` | `false` | Test: connect only through the TURN relay. |
 | `online_version` | *(empty)* | Test override of the version string rooms must match (empty = the build's). |
@@ -667,13 +669,13 @@ for it (up to `online_connect_wait_ms`) instead of showing an empty list.
 
 The two PCs connect directly (ICE: STUN hole punching), so no port forwarding is needed; when a direct
 connection isn't possible they go through a TURN relay the lobby hands out per match. Your name in the lobby and
-in the game is `online_name` in `burstlimit.toml` (max 15 characters; empty = your Windows user name). The guest
+in the game is `online_name` in `burstlimit.toml` (max 15 characters; empty = "Player"). The guest
 takes the host's online settings (`online_input_delay`, `online_input_channel`, `online_tick_sleep`,
 `online_fast_tick`) for the session, and they can't change until it ends.
 
 **Input delay** (`online_input_delay`, F1 -> GAME -> Online input delay): in lobby matches each player's input
 is sent every frame, and both PCs run it a few frames later (the host's choice). **Auto** (the default since
-0.8.0) picks it from the ping when the match starts: with rollback, 2 frames in the fight (more only at a very
+0.8.0) picks it from the ping when the match starts: with rollback, 2 to 4 frames in the fight (more only at a very
 high ping) and the ping's delay outside the fight; with Classic, the ping's delay. A fixed value (2-8) is used
 as is: with Classic the fight only waits for the other player when the ping is higher than the delay covers -
 one frame is 16.7 ms: about 2 frames per 25 ms of one-way ping plus a frame of margin. Rough guide: **2** for a
@@ -727,6 +729,12 @@ may see a short jump of the other fighter at a high ping; your own inputs always
   over and left the fighters above the old stage, issue #33); both PCs always go to the same aerial stage; the
   input delay is set back to **Auto** once (a fixed number from an older setup meant extra input lag with
   rollback); a crash guard for released textures also covers bad (not only empty) texture pointers.
+- **Since 0.8.6** (both players need it): at about 160 ms ping the fight shows less than half as many repeated
+  pictures as 0.8.5 and the fight clock no longer skips (two copies on one PC, simulated ping); **Auto** uses 3 or 4 frames instead of 2 at a high ping,
+  which makes the other fighter jump less; a PC that freezes for a few seconds in a fight no longer puts the two PCs
+  out of sync; a match that can't go on ends with a message that says why; the two PCs compare the match's settings,
+  characters and start forms before the fight; a PC that loads more than 10 seconds longer than the other no longer ends
+  the match; and the host's input delay is no longer saved into the guest's settings.
 
 ### Room rules (Player Match) - since 0.6.0
 When a guest joins your Player Match room, you (the host) get a **Room Rules** menu: each player's **Health**
@@ -818,7 +826,7 @@ mods/
 
 ## Known issues
 
-- **Rollback netcode is a beta (0.8.0 - 0.8.5)**: it has mostly been tested with two copies on one PC through
+- **Rollback netcode is a beta (0.8.0 - 0.8.6)**: it has mostly been tested with two copies on one PC through
   simulated ping, jitter and packet loss. At a very high ping (above ~200 ms) a transformation can still slow the
   fight down for a moment. If a match desyncs it ends with a notice; if rollback
   gives you trouble, pick **Netcode: Classic** in the Player Match Room Rules and please report it with both

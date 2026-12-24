@@ -567,6 +567,8 @@ void TitleSetup(PPCContext& ctx, uint8_t* base) {
 void StartFight(PPCContext& ctx, uint8_t* base, const Request& request, bool from_menu) {
   const uint32_t c1 = request.p1.character;
   const uint32_t c2 = request.p2.character;
+  // Player 2 on the second controller (the title's set-up leaves it without one: the fight then only shows "PAUSED 2P").
+  if (request.mode == Mode::kVersus2P) Call(ctx, base, sub_82280260, 1, 1);
   // The sides, as if every window had been confirmed with A.
   Call(ctx, base, sub_82233C78);
   const uint32_t sides[2] = {kSideBlocks, kSideBlocks + kSideStride};

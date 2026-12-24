@@ -273,6 +273,22 @@ uint32_t SideStep(rex::memory::Memory* memory, uint32_t side) {
 
 }  // namespace
 
+// burstlimit_agree.cpp: the start forms as both PCs confirm them before a match loads.
+int BurstLimitFormsLocalPick(uint32_t side, uint32_t character) {
+  if (side > 1 || character >= kCharacterCount || !FormsAllowed()) return 0;
+  return g_forms[side][character].load(std::memory_order_relaxed);
+}
+int BurstLimitFormsRemotePick(uint32_t side, uint32_t character) {
+  if (character >= kCharacterCount || g_remote_side.load(std::memory_order_acquire) != int(side)) return 0;
+  return g_remote_forms[character].load(std::memory_order_relaxed);
+}
+void BurstLimitFormsSetRemote(uint32_t side, uint32_t character, uint8_t form) {
+  if (side > 1 || character >= kCharacterCount) return;
+  g_remote_forms[character].store(std::min<uint8_t>(form, uint8_t(std::max(FormCount(character) - 1, 0))),
+                                  std::memory_order_relaxed);
+  g_remote_side.store(int(side), std::memory_order_release);
+}
+
 // Mid-asm hook at 0x82249174 in sub_82249140 (the character select's logic):
 // r31 = the screen's object.
 void BurstLimitCharSelectFrame(PPCRegister& r31) {
@@ -290,6 +306,10 @@ void BurstLimitCharSelectFrame(PPCRegister& r31) {
     ForgetRemoteForms();
     REXLOG_INFO("Character select (online): this console is side {}; start forms are exchanged",
                 local);
+  }
+  if (const auto test = rex::cvar::GetFlagByName("online_test_form"); local >= 0 && !test.empty() && test != "0") {
+    for (uint32_t c = 0; c < kCharacterCount; ++c)
+      g_forms[local][c].store(uint8_t(std::clamp(std::atoi(test.c_str()), 0, std::max(FormCount(c) - 1, 0))), std::memory_order_relaxed);
   }
   // The local side's forms, a few times a second for as long as the screen
   // runs - also when nothing but A was pressed (the other console then loads
@@ -339,6 +359,7 @@ bool BurstLimitFormsOnSide(uint8_t kind, const uint8_t* body, size_t size) {
   if (kind != kSideForms) {
     return false;
   }
+  if (rex::cvar::GetFlagByName("online_test_lose_forms") == "true") return true;  // test: as if lost
   const int local = LocalSide(GuestMemory());
   if (size < 2 + kCharacterCount || body[0] != kFormsVersion || local < 0 ||
       int(body[1]) != 1 - local) {
