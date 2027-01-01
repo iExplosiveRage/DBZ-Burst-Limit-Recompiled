@@ -87,10 +87,15 @@ REXCVAR_DEFINE_STRING(quick_fight, "", "Debug",
                       "Goku vs Raditz). The command "
                       "quick_fight_now <same> starts one from the title or main menu");
 
+REXCVAR_DEFINE_BOOL(skip_intro, false, "Patches",
+                    "Start at the main menu: skips the logos, the opening movie and the title, "
+                    "loads the save and closes its notice");
+
 // burstlimit_forms.cpp
 int BurstLimitFormCount(uint32_t character);
 const char* BurstLimitFormName(uint32_t character, int form);
 void BurstLimitSetStartForm(uint32_t side, uint32_t character, int form);
+void BurstLimitGokuUltimatesEnsure();
 
 // The game's functions this calls (weak recompiled ones; the screens' are
 // replaced below and call their originals).
@@ -149,6 +154,7 @@ struct Fighter {
   uint32_t character = 0;
   int form = 0;
   uint32_t color = 0;
+  int ultimate = -1;  // the ultimate's slot (-1: the window's first entry)
 };
 
 struct Request {
@@ -214,6 +220,10 @@ constexpr StageName kStages[] = {
     {"seaside", 22, "Seaside Cliffs"},
     {"cliffs", 22, "Seaside Cliffs"},
     // The stage files' codes.
+    // A mod's stage (burstlimit_modstage.cpp; Plains if no mod has one).
+    {"urban", 28, "Urban Area"},
+    {"urbanarea", 28, "Urban Area"},
+    {"modstage", 28, "Mod stage"},
     {"pln", 8, "Plains"},
     {"plm", 18, "Plains (alternate colors)"},
     {"nmd", 24, "Namek"},
@@ -283,6 +293,9 @@ std::optional<int> ParseForm(uint32_t character, std::string_view token) {
   if (key == "base" || key == "normal") {
     return 0;
   }
+  if (key == "extra" && character == 3) {  // Vegeta's 4th form, whatever its mod calls it
+    return count > 3 ? std::optional<int>(3) : std::nullopt;
+  }
   if (key == "ss" || key == "ssj" || key == "ss1" || key == "ssj1") {
     key = "supersaiyan";
   } else if (key == "ss2" || key == "ssj2") {
@@ -292,6 +305,8 @@ std::optional<int> ParseForm(uint32_t character, std::string_view token) {
       return count > 2 ? std::optional<int>(2) : std::nullopt;
     }
     key = "supersaiyan2";
+  } else if (key == "ss4" || key == "ssj4") {
+    key = "supersaiyan4";
   } else if (key == "up") {
     key = "unlockedpotential";
   } else if (key == "full") {
@@ -382,6 +397,14 @@ bool ParseFighter(std::string_view token, Fighter& fighter, std::string& error) 
       return false;
     }
     fighter.color = color;
+  }
+  if (parts.size() > 3 && !parts[3].empty()) {
+    uint32_t ultimate;
+    if (!ParseNumber(parts[3], ultimate) || ultimate > 7) {
+      error = "bad ultimate slot '" + std::string(parts[3]) + "'";
+      return false;
+    }
+    fighter.ultimate = int(ultimate);
   }
   return true;
 }
@@ -519,6 +542,26 @@ uint32_t DefaultUltimate(uint8_t* base, uint32_t character) {
   return R16(base, list) ? R16(base, list + 4) : 0;
 }
 
+// The slot asked for, if the character has it: Goku's 4th (Dragon Fist) is only
+// there with its mod, and a slot without a ki gauge size crashes the fight.
+uint32_t UltimateSlot(uint8_t* base, uint32_t character, int slot) {
+  if (slot < 0) {
+    return DefaultUltimate(base, character);
+  }
+  uint32_t list = R32(base, kUltimateLists + character * 4);
+  if (!list) {
+    list = kUltimateListDefault;
+  }
+  const uint32_t count = R16(base, list);
+  for (uint32_t i = 0; i < count && i < 8; ++i) {
+    if (R16(base, list + 4 + i * 4) == uint32_t(slot)) {
+      return uint32_t(slot);
+    }
+  }
+  REXLOG_WARN("Quick fight: character {} has no ultimate in slot {} (is its mod off?); using the first", character, slot);
+  return DefaultUltimate(base, character);
+}
+
 // The Drama Piece partner the partner window starts on: the first of its list
 // that isn't the character itself (Goku vs Krillin: Krillin and Goku, as
 // confirming the windows with A gives).
@@ -571,6 +614,7 @@ void StartFight(PPCContext& ctx, uint8_t* base, const Request& request, bool fro
   if (request.mode == Mode::kVersus2P) Call(ctx, base, sub_82280260, 1, 1);
   // The sides, as if every window had been confirmed with A.
   Call(ctx, base, sub_82233C78);
+  BurstLimitGokuUltimatesEnsure();
   const uint32_t sides[2] = {kSideBlocks, kSideBlocks + kSideStride};
   const Fighter* fighters[2] = {&request.p1, &request.p2};
   for (int side = 0; side < 2; ++side) {
@@ -578,7 +622,7 @@ void StartFight(PPCContext& ctx, uint8_t* base, const Request& request, bool fro
     const uint32_t c = fighters[side]->character;
     W32(base, b + 8, 100);  // the side's step: done
     W32(base, b + 16, c);
-    W32(base, b + 48, DefaultUltimate(base, c));
+    W32(base, b + 48, UltimateSlot(base, c, fighters[side]->ultimate));
     W32(base, b + 52, DefaultPartner(base, c));
     W8(base, b + 65, 0);
     W32(base, b + 56, fighters[side]->color % ColorCount(base, c));
@@ -835,6 +879,83 @@ bool ScreenSettled(uint8_t* base, uint32_t slot, Screen screen) {
 
 std::atomic<int> g_logged_wait{-1};
 
+// --- skip_intro: boot -> main menu. The boot screen (logos) is done on its
+// first frame like after its own last one (game mode 2 queued: the title; the
+// title sets up everything the boot screen would), then a thread presses what a
+// player would: START on the title, which signs in its controller, and A on
+// what comes between it and the main menu (the save is read, its notice).
+std::atomic<bool> g_skip_intro{false};
+
+// The first connected controller, 0 (also the keyboard's) without one: the
+// title gives player 1 the controller START came from.
+uint32_t FirstController(rex::input::InputSystem* input) {
+  for (uint32_t user = 0; user < 4; ++user) {
+    rex::input::X_INPUT_STATE state = {};
+    if (input->GetStateForUI(user, &state, true) == 0) {  // X_ERROR_SUCCESS
+      return user;
+    }
+  }
+  return 0;
+}
+
+void SkipIntroDriver() {
+  using namespace std::chrono;
+  auto* runtime = rex::Runtime::instance();
+  auto* memory = runtime ? runtime->memory() : nullptr;
+  auto* input = runtime ? static_cast<rex::input::InputSystem*>(runtime->input_system()) : nullptr;
+  if (!memory || !input) {
+    return;
+  }
+  uint8_t* base = memory->TranslateVirtual<uint8_t*>(0);
+  const auto start = steady_clock::now();
+  const auto ms = [&] { return duration_cast<milliseconds>(steady_clock::now() - start).count(); };
+  const uint32_t user = FirstController(input);
+  std::string last;
+  int64_t next_press = 0;
+  int presses = 0;
+  while (ms() < 40000) {
+    std::this_thread::sleep_for(milliseconds(16));
+    std::string now;
+    bool title_busy = false, title_ready = false, main_menu = false;
+    for (uint32_t i = 0; i < kScreenSlotCount; ++i) {
+      const uint32_t slot = kScreenSlots + i * kScreenSlotStride;
+      if (!R32(base, slot)) {
+        continue;
+      }
+      const uint32_t type = R32(base, slot + 8), step = R32(base, slot + 48);
+      now += std::to_string(type) + ":" + std::to_string(step) + " ";
+      title_busy |= type == 1 && step < 2;  // (3: the save notice, over the title)
+      title_ready |= type == 1 && step == 2;
+      main_menu |= type == 4;
+    }
+    if (now != last) {
+      REXLOG_INFO("Skip intro: {:.2f} s, screens {}({} presses)", ms() / 1000.0, now, presses);
+      last = now;
+    }
+    if (main_menu) {  // (never a press here: A would pick a mode)
+      REXLOG_INFO("Skip intro: main menu after {:.2f} s", ms() / 1000.0);
+      break;
+    }
+    if (ms() >= next_press && !title_busy && !now.empty()) {
+      input->InjectButtons(user, title_ready ? 0x0010 : 0x1000, 60, 0, 0);
+      next_press = ms() + 200;
+      ++presses;
+    }
+  }
+  rex::FlushLogging();
+}
+
+// The boot screen with skip_intro on: true = done.
+bool SkipIntroAtBoot(PPCContext& ctx, uint8_t* base) {
+  if (!REXCVAR_GET(skip_intro) || !REXCVAR_GET(quick_fight).empty() ||
+      g_has_pending.load(std::memory_order_acquire) || g_skip_intro.exchange(true)) {
+    return false;
+  }
+  Call(ctx, base, sub_82232AD8, 2);
+  std::thread(SkipIntroDriver).detach();
+  return true;
+}
+
 // From a screen's function. The boot screen reads the startup cvar on its
 // first frame; before the title's Start (boot, opening movie, title) the
 // title's set-up runs too - the main menu already did it (and may have loaded
@@ -935,6 +1056,12 @@ void ScreenWithQuickFight(PPCContext& ctx, uint8_t* base, Screen screen,
     case Outcome::kNone:
       break;
   }
+  const uint32_t slot = ctx.r3.u32;
+  if (screen == Screen::kBoot && SkipIntroAtBoot(ctx, base)) {
+    ctx.r3.u64 = 1;
+    return;
+  }
+  ctx.r3.u64 = slot;
   original(ctx, base);
 }
 

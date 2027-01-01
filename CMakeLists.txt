@@ -21,17 +21,23 @@ set(BURSTLIMIT_SOURCES
     src/burstlimit_achievements.cpp
     src/burstlimit_branding.cpp
     src/burstlimit_buttons.cpp
+    src/burstlimit_buttonmap.cpp
+    src/burstlimit_buttonscreen.cpp
     src/burstlimit_camera.cpp
     src/burstlimit_cpk.cpp
     src/burstlimit_agree.cpp
     src/burstlimit_feel.cpp
     src/burstlimit_loadwait.cpp
     src/burstlimit_forms.cpp
+    src/burstlimit_ultimates.cpp
     src/burstlimit_install.cpp
     src/burstlimit_kicharge.cpp
     src/burstlimit_launcher.cpp
     src/burstlimit_texpack.cpp
     src/burstlimit_discord.cpp
+    src/burstlimit_crates.cpp
+    src/burstlimit_dragon.cpp
+    src/burstlimit_tail.cpp
     src/burstlimit_drama.cpp
     src/burstlimit_exit.cpp
     src/burstlimit_menuart.cpp
@@ -42,6 +48,9 @@ set(BURSTLIMIT_SOURCES
     src/burstlimit_native_scope.cpp
     src/burstlimit_netinput.cpp
     src/burstlimit_online.cpp
+    src/burstlimit_modmusic.cpp
+    src/burstlimit_modstage.cpp
+    src/burstlimit_modstage_menu.cpp
     src/burstlimit_online_rules.cpp
     src/burstlimit_patches.cpp
     src/burstlimit_quickfight.cpp

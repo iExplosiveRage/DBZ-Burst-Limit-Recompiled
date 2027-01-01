@@ -104,6 +104,8 @@ REX_EXTERN(__imp__sub_821DA1B8);
 REX_EXTERN(__imp__sub_821DD248);
 REX_EXTERN(__imp__sub_82141F20);
 REX_EXTERN(sub_82232AD8);
+REX_EXTERN(__imp__sub_82181A08);
+REX_EXTERN(__imp__sub_82181AE0);
 REX_EXTERN(sub_8217C690);  // Reset Standing Position (the pause menu's choice 1)  // queue game mode r3 (6 = start the battle with the committed settings)
 
 namespace {
@@ -292,6 +294,8 @@ std::atomic<int> g_play_len_shown{0};
 // ------------------------------------------------------------------ requests
 std::atomic<bool> g_req_record{false};
 std::atomic<bool> g_req_play{false};
+// Per player: the start form an instant reset keeps (0 = the game's own way, back to the base form).
+std::atomic<int> g_keep_form[2] = {0, 0};
 std::atomic<bool> g_req_reset{false};
 std::atomic<bool> g_req_restart{false};
 std::atomic<bool> g_req_save{false};
@@ -1283,6 +1287,12 @@ void BurstLimitTrainingTick(rex::memory::Memory* memory) {
     // type 1 it ends up driven by nothing - no command step any more); DummyPadForTick sets 1 again next tick.
     const uint32_t request = Load<uint32_t>(memory, kRequestPointer);
     if (request && Readable(memory, request + 0x58, 4)) Store<uint32_t>(memory, request + 0x58, kTypeCpu);
+    // A chosen start form stays on: the round start only clears it (sub_82183498) - see KeepFormOnReset.
+    for (int p = 0; p < 2; ++p) {
+      const uint32_t f = Fighter(memory, p);
+      const int form = g_set.form[p].load();
+      g_keep_form[p] = f && form > 0 && int(Load<int16_t>(memory, f + kFighterForm)) == form ? form : 0;
+    }
     rex::ppc::GuestToHostFunction<void>(sub_8217C690);
     if (g_set.swapped.load()) g.swap_in = 3;
     // A new start: no reading carried over from before the reset (an attack still "waiting" gave -105 frames).
@@ -1308,10 +1318,6 @@ void BurstLimitTrainingTick(rex::memory::Memory* memory) {
         // start keeps the game's plain reset.
         const bool active = g_set.form[p].load() != 0 || g_set.form[p].load() != g.loaded_form[p];
         if (f && active && int(Load<int16_t>(memory, f + kFighterForm)) != g_set.form[p].load()) differ = true;
-        // The game's own reset (sub_8217C690) puts both fighters back in their base form (it clears the match
-        // request's start form, +6): with a start form chosen, a plain reset would lose it and the next Back + A
-        // would restart - every other reset. So with a start form chosen the reset is always the forms restart.
-        if (f && g_set.form[p].load() != 0) differ = true;
       }
       if (differ) {
         REXLOG_INFO("[Training] reset: forms {} / {} wanted, {} / {} on: restart with forms", g_set.form[0].load(),
@@ -1746,6 +1752,33 @@ extern "C" REX_FUNC(sub_82141F20) {
     }
   }
   __imp__sub_82141F20(ctx, base);
+}
+
+// Round start of the Training reset: these put player 1 / 2 back in the base form (model, +1200 and the match
+// request's start form +6). Skipped for a fighter whose chosen start form stays on, the way the game itself skips
+// them for mode 6; sub_82181FB0 then starts the round in the form the request names.
+namespace {
+bool KeepFormOnReset(int p) {
+  const int form = g_keep_form[p].exchange(0);
+  auto* m = Mem();
+  if (!form || !m || !InTraining(m)) return false;
+  const uint32_t f = Fighter(m, p);
+  if (!f || int(Load<int16_t>(m, f + kFighterForm)) != form) return false;
+  const uint32_t player = Load<uint32_t>(m, f + 4);
+  const uint32_t entry = player && Readable(m, player + 56, 4) ? Load<uint32_t>(m, player + 56) : 0;
+  if (!entry || !Readable(m, entry, 0x14)) return false;
+  Store<uint16_t>(m, entry + 6, uint16_t(form));
+  REXLOG_INFO("[Training] reset: player {} stays in form {}", p + 1, form);
+  return true;
+}
+}  // namespace
+
+extern "C" REX_FUNC(sub_82181A08) {
+  if (!KeepFormOnReset(0)) __imp__sub_82181A08(ctx, base);
+}
+
+extern "C" REX_FUNC(sub_82181AE0) {
+  if (!KeepFormOnReset(1)) __imp__sub_82181AE0(ctx, base);
 }
 
 // Leaving the fight for the character select: a restart queues the fight again instead.

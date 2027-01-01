@@ -823,6 +823,302 @@ address = 0x822983EC
 name = "BurstLimitRankedArbitration"
 registers = ["r30"]
 
+# --- Goku's Super Saiyan 2, a 4th form (src/burstlimit_forms.cpp) ---
+
+# sub_82171A50 (can a moveset entry be used now), lhz r9,1200(r31) done:
+# form 3 checked as form 2; the transformation also allowed in form 2.
+[[entrypoint.midasm_hook]]
+address = 0x82171A94
+name = "BurstLimitGokuFormMask"
+registers = ["r9", "r11", "r30", "r31"]
+
+# sub_821A95D0 (set form), stw r11,1876(r31): form 3 takes form 2's moveset chunk.
+[[entrypoint.midasm_hook]]
+address = 0x821A97C8
+name = "BurstLimitGokuFormMoveset"
+registers = ["r11", "r29", "r30", "r31"]
+
+# sub_82180608 (HUD status), sth r11,2(r30): form 3 shows form 2's face.
+[[entrypoint.midasm_hook]]
+address = 0x82180654
+name = "BurstLimitGokuFormHudFace"
+registers = ["r11", "r31"]
+
+# sub_82233DF0 (highest unlocked form), after bl sub_8221A950.
+[[entrypoint.midasm_hook]]
+address = 0x82233E38
+name = "BurstLimitGokuFormUnlock"
+registers = ["r3", "r30", "r31"]
+
+# sub_821CACA8 (command list), lhz r11,1200(r24) done.
+[[entrypoint.midasm_hook]]
+address = 0x821CAF30
+name = "BurstLimitGokuFormCommandList"
+registers = ["r11", "r24"]
+
+# The CPU/AI block's per-form script table ([ai+0] = moveset chunk 0, entry
+# form + 2): Goku's has none for form 3 -> form 2's. sub_82166xxx (per frame,
+# lwzx r11,r11,r10 with no null check) and sub_82165xxx (setup, lwzx r11,r10,r11).
+[[entrypoint.midasm_hook]]
+address = 0x82166A60
+name = "BurstLimitGokuFormAiFrame"
+registers = ["r10", "r11"]
+
+[[entrypoint.midasm_hook]]
+address = 0x82165F60
+name = "BurstLimitGokuFormAiSetup"
+registers = ["r10", "r11"]
+
+# The fighter's lighting per form (sub_821EF1B0 / sub_821EF4A0 / sub_821EF818,
+# the switch on the character: Goku's case gives forms 1-2 the transformed
+# lighting sub_821EF0E0, any other form the plain one): form 3 lit as a
+# transformed form, like Super Saiyan (else the body looks washed out).
+[[entrypoint.midasm_hook]]
+address = 0x821EF338
+name = "BurstLimitGokuFormLightA"
+registers = ["r30", "r31"]
+jump_address_on_true = 0x821EF340
+
+[[entrypoint.midasm_hook]]
+address = 0x821EF6AC
+name = "BurstLimitGokuFormLightB"
+registers = ["r30", "r31"]
+jump_address_on_true = 0x821EF6B4
+
+[[entrypoint.midasm_hook]]
+address = 0x821EF974
+name = "BurstLimitGokuFormLightC"
+registers = ["r27", "r31"]
+jump_address_on_true = 0x821EF97C
+
+# sub_821E7A58 (the light colour per form, Goku's case: forms 1-2 the
+# transformed colour): r4 = the fighter, r9 = its form.
+[[entrypoint.midasm_hook]]
+address = 0x821E7BA8
+name = "BurstLimitGokuFormLightColour"
+registers = ["r4", "r9"]
+jump_address_on_true = 0x821E7B90
+
+# Goku SSJ4 second skin (colour 1): Super Saiyan's render tables for form 4 (sub_821F03B8 / sub_821F03D8).
+[[entrypoint.midasm_hook]]
+address = 0x821F03CC
+name = "BurstLimitGokuSkin2TableA"
+registers = ["r4", "r11"]
+
+[[entrypoint.midasm_hook]]
+address = 0x821F03EC
+name = "BurstLimitGokuSkin2TableB"
+registers = ["r4", "r11"]
+
+# Dragon Fist dragon (#ASE 72 / 74): spawn with the yaw Goku -> victim (sub_821554D0 around bl sub_821550E8).
+[[entrypoint.midasm_hook]]
+address = 0x821556B8
+name = "BurstLimitGokuDragonSpawnBegin"
+registers = ["r1", "r31"]
+
+[[entrypoint.midasm_hook]]
+address = 0x821556C0
+name = "BurstLimitGokuDragonSpawnEnd"
+registers = ["r1"]
+
+# Dragon Fist's living dragon (src/burstlimit_dragon.cpp): where a model's vertices lie (sub_820FB200), and a
+# fighter's tick (sub_821A9CC8).
+[[entrypoint.midasm_hook]]
+address = 0x820FB340
+name = "BurstLimitDragonModelMade"
+registers = ["r28", "r31"]
+
+[[entrypoint.midasm_hook]]
+address = 0x821A9DA8
+name = "BurstLimitDragonTick"
+registers = ["r31"]
+
+# ... and the draw thread's next frame (sub_820EA188).
+[[entrypoint.midasm_hook]]
+address = 0x820EA240
+name = "BurstLimitDragonDraw"
+
+# The Super Saiyan 4 tail and hair (src/burstlimit_tail.cpp): a fighter's joints are made (end of sub_821A9CC8), and
+# the force on a joint of the rotation springs (sub_8218AD00).
+[[entrypoint.midasm_hook]]
+address = 0x821AA1B0
+name = "BurstLimitTailTick"
+registers = ["r30", "r31"]
+
+[[entrypoint.midasm_hook]]
+address = 0x8218B354
+name = "BurstLimitHairBreeze"
+registers = ["r1", "r24"]
+
+# Every effect (sub_8214F0D0, sub_82117C38): log / swap Super Saiyan 4 Goku's; two shared ones in his colours.
+[[entrypoint.midasm_hook]]
+address = 0x8214F0DC
+name = "BurstLimitGokuEffect"
+registers = ["r1", "r3", "r4", "r5"]
+
+[[entrypoint.midasm_hook]]
+address = 0x82161E88
+name = "BurstLimitGokuChargeFlash"
+registers = ["r3", "r31"]
+
+[[entrypoint.midasm_hook]]
+address = 0x82162774
+name = "BurstLimitGokuChargeBack"
+registers = ["r3", "r30"]
+
+[[entrypoint.midasm_hook]]
+address = 0x82117C40
+name = "BurstLimitGokuEffectMade"
+registers = ["r1", "r3"]
+
+# sub_82141F20 (menu text by bank r3 / id r4): Super Saiyan 4's Kamehameha name.
+[[entrypoint.midasm_hook]]
+address = 0x82141F20
+name = "BurstLimitGokuSsj4Name"
+registers = ["r3", "r4"]
+return_on_true = true
+
+# --- Goku's 4th ultimate, Dragon Fist (src/burstlimit_ultimates.cpp) ---
+
+# sub_82170370 (may the player's ultimate slot use this #BCM entry): replaced; slot 3 = entries with all bits 0x700.
+[[entrypoint.midasm_hook]]
+address = 0x82170370
+name = "BurstLimitUltimateSlotCheck"
+registers = ["r3", "r4"]
+return_on_true = true
+
+# sub_822120A0: the request's ki gauge (+50) for slot 3.
+[[entrypoint.midasm_hook]]
+address = 0x822121A4
+name = "BurstLimitUltimateRequestBars"
+registers = ["r10", "r11"]
+
+# sub_821A4560 (Training pause: ultimate changed): ki gauge for slot 3.
+[[entrypoint.midasm_hook]]
+address = 0x821A4604
+name = "BurstLimitUltimateTrainingBars"
+registers = ["r7", "r10", "r31"]
+
+# sub_8218EAB8: the ki an ultimate takes, slot 3.
+[[entrypoint.midasm_hook]]
+address = 0x8218EB7C
+name = "BurstLimitUltimateFireBars"
+registers = ["r9", "r10", "r11"]
+
+# sub_821A4150: event id 60 + slot * 10, slot 3 -> slot 1's.
+[[entrypoint.midasm_hook]]
+address = 0x821A41C0
+name = "BurstLimitUltimateEventId"
+registers = ["r11"]
+
+# sub_8221B540: no save unlock byte for slot 3.
+[[entrypoint.midasm_hook]]
+address = 0x8221B778
+name = "BurstLimitUltimateSaveSeen"
+registers = ["r10"]
+
+# sub_821CACA8: command list shows the slot's ultimate entries.
+[[entrypoint.midasm_hook]]
+address = 0x821CAFB4
+name = "BurstLimitUltimateCommandList"
+registers = ["r10", "r11", "r26"]
+
+# sub_821CD588: ultimate name in the command list (before / after the text lookup).
+[[entrypoint.midasm_hook]]
+address = 0x821CD898
+name = "BurstLimitUltimateListNameId"
+registers = ["r4", "r10"]
+[[entrypoint.midasm_hook]]
+address = 0x821CD89C
+name = "BurstLimitUltimateListName"
+registers = ["r3"]
+[[entrypoint.midasm_hook]]
+address = 0x821CD920
+name = "BurstLimitUltimateListNameId"
+registers = ["r4", "r10"]
+[[entrypoint.midasm_hook]]
+address = 0x821CD924
+name = "BurstLimitUltimateListName"
+registers = ["r3"]
+
+# Ultimate window sub_82234140: row 3's slot isn't stored in 0x8424D664.
+[[entrypoint.midasm_hook]]
+address = 0x82234458
+name = "BurstLimitGokuUltimateRowStore"
+registers = ["r27"]
+jump_address_on_true = 0x8223445C
+
+# Ultimate window: row 3's cost.
+[[entrypoint.midasm_hook]]
+address = 0x822346C8
+name = "BurstLimitGokuUltimateCost"
+registers = ["r1", "r19", "r21", "r31"]
+
+# Ultimate window: the cursor starts on row 3 when slot 3 was picked.
+[[entrypoint.midasm_hook]]
+address = 0x82234738
+name = "BurstLimitGokuUltimateCursor"
+registers = ["r30", "r31"]
+
+# Ultimate window: the NEW flags moved to +2000.
+[[entrypoint.midasm_hook]]
+address = 0x82234758
+name = "BurstLimitGokuUltimateNewFlags"
+registers = ["r4", "r19", "r31"]
+
+# Ultimate window online sends: row 3 -> slot 3.
+[[entrypoint.midasm_hook]]
+address = 0x82234798
+name = "BurstLimitGokuUltimateSend"
+registers = ["r10", "r30", "r31"]
+[[entrypoint.midasm_hook]]
+address = 0x82234B50
+name = "BurstLimitGokuUltimateSend"
+registers = ["r10", "r30", "r31"]
+[[entrypoint.midasm_hook]]
+address = 0x82234C08
+name = "BurstLimitGokuUltimateSend"
+registers = ["r10", "r30", "r31"]
+[[entrypoint.midasm_hook]]
+address = 0x82234CFC
+name = "BurstLimitGokuUltimateSend"
+registers = ["r10", "r30", "r31"]
+
+# Ultimate window online, the other side: slot 3 -> row 3.
+[[entrypoint.midasm_hook]]
+address = 0x82234998
+name = "BurstLimitGokuUltimateRemote"
+registers = ["r10", "r30", "r31"]
+jump_address_on_true = 0x8223499C
+
+# Screens that map the window's row to its slot: row 3 -> slot 3.
+[[entrypoint.midasm_hook]]
+address = 0x82265890
+name = "BurstLimitGokuUltimateReadTraining"
+registers = ["r11", "r29", "r31"]
+[[entrypoint.midasm_hook]]
+address = 0x82270B50
+name = "BurstLimitGokuUltimateReadVersus"
+registers = ["r11", "r29", "r30"]
+[[entrypoint.midasm_hook]]
+address = 0x82271390
+name = "BurstLimitGokuUltimateReadVersus"
+registers = ["r11", "r29", "r30"]
+[[entrypoint.midasm_hook]]
+address = 0x8226BEB0
+name = "BurstLimitGokuUltimateReadOther"
+registers = ["r11", "r28", "r30"]
+[[entrypoint.midasm_hook]]
+address = 0x8227CB3C
+name = "BurstLimitGokuUltimateReadOnline"
+registers = ["r11", "r26", "r30"]
+
+# Ultimate window: 4 rows in the 3-row frame (row height x 3/4).
+[[entrypoint.midasm_hook]]
+address = 0x8223448C
+name = "BurstLimitGokuUltimateRowHeight"
+registers = ["r21", "r22", "r31"]
+
 # --- Xbox LIVE sign-in follows player 1's controller (src/burstlimit_signin.cpp) ---
 # sub_82280260(slot r3, controller r4) sets the controller of a player slot (the title's
 # "press Start" pad becomes slot 0): the profile is signed in on slot 0's controller.

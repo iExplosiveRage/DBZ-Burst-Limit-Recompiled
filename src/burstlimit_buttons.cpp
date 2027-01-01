@@ -1000,6 +1000,9 @@ int StyleFromGamepadType(uint8_t type) {
 // the fight's keys) - the keyboard icons are the fight's keys then.
 std::atomic<bool> g_in_battle{false};
 
+// The last controller seen, whatever the prompts show (kXbox before one is).
+std::atomic<int> g_pad_style{kXbox};
+
 int ResolveStyle(bool poll_controller) {
   const std::string value = REXCVAR_GET(button_icons);
   const int keyboard = g_in_battle.load() ? kKeyboardFight : kKeyboard;
@@ -1026,6 +1029,9 @@ int ResolveStyle(bool poll_controller) {
       // A pad of unknown type after the keyboard: Xbox (as for unknown pads).
       if (style < 0 && !keys && IsKeyboardStyle(g_auto_style.load())) {
         style = kXbox;
+      }
+      if (style >= 0 && !IsKeyboardStyle(style)) {
+        g_pad_style.store(style);
       }
       if (style >= 0 && style != g_auto_style.load()) {
         g_auto_style.store(style);
@@ -1170,6 +1176,46 @@ bool BurstLimitRestyleWindowIcon(int index, int style, BurstLimitTexture& image)
     return true;
   }
   return false;
+}
+
+// The controller in use for the button screen (burstlimit_buttonscreen.cpp):
+// 0 Xbox, 1 PlayStation, 2 Switch - never the keyboard.
+int BurstLimitControllerStyle() {
+  const int style = ResolveStyle(false);
+  return IsKeyboardStyle(style) ? g_pad_style.load() : style;
+}
+
+// The controller picture of Control Settings in `style`, `shrink` (1, 2 or 4)
+// times smaller than it's stored (1856x1280).
+bool BurstLimitControllerPicture(int style, int shrink, BurstLimitTexture& image) {
+  const Image* picture = GetPicture(style, kPictureScale);
+  if (!picture) {
+    return false;
+  }
+  const Image scaled = shrink > 1 ? Shrink(*picture, shrink) : *picture;
+  image.width = uint32_t(scaled.width);
+  image.height = uint32_t(scaled.height);
+  image.rgba.assign(scaled.pixels.size() * 4, 0);
+  ToRgba8(scaled, image.rgba.data());
+  BleedColors(image.rgba, scaled.width, scaled.height);
+  return true;
+}
+
+// A button's icon in `style`, fitted into a `size` square; `button` as in
+// Button (A, B, X, Y, LB, RB, LT, RT).
+bool BurstLimitControllerIcon(int style, int button, int size, BurstLimitTexture& image) {
+  const Icon* icon =
+      button >= 0 && button < int(Button::kCount) ? GetIcon(style, Button(button)) : nullptr;
+  if (!icon) {
+    return false;
+  }
+  Image out(size, size);
+  DrawIcon(out, *icon, {1.0f, 1.0f, float(size - 2), float(size - 2)}, true);
+  image.width = image.height = uint32_t(size);
+  image.rgba.assign(out.pixels.size() * 4, 0);
+  ToRgba8(out, image.rgba.data());
+  BleedColors(image.rgba, size, size);
+  return true;
 }
 
 // From the app's OnPreSetup.

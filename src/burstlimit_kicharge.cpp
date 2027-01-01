@@ -63,6 +63,8 @@
 #include <rex/ppc/context.h>
 #include <rex/runtime.h>
 
+#include "burstlimit_buttonmap.h"
+
 REXCVAR_DEFINE_BOOL(ki_charge, false, "Patches",
                     "Hold L3 in a fight to charge Ki (Shin Budokai style): the fighter powers up "
                     "in place and the Ki gauge fills faster. Online, the host's setting is used.")
@@ -146,8 +148,6 @@ constexpr uint64_t kDrainBit = 1ull << 38;
 constexpr uint32_t kPads = 0x8413F5F0;
 constexpr uint32_t kPadSize = 212;
 constexpr uint32_t kSlotTable = 0x8424DB58 + 28;
-constexpr uint32_t kButtonL3 = 0x40;
-constexpr uint32_t kButtonR3 = 0x80;
 
 // Aura drawing (sub_82145E98): per-player settings at *(0x826B1964) + player
 // * 704 (+680 strength); constant 0x82084138 scales it.
@@ -610,13 +610,15 @@ void BurstLimitOnlineDelayMaskInput(rex::memory::Memory* memory, uint32_t input)
 
 // Mid-asm hook at 0x82172340 in sub_821721D8 (the local input task, after
 // the controller's command word at r31+64 got its pad and direction bits and
-// only when input isn't locked): L3 held (without R3) -> bit 31.
+// only when input isn't locked): L3 held (without R3, or the button picked in
+// F1 > CONTROLLER) -> bit 31.
 void BurstLimitKiChargeInput(PPCRegister& r31) {
   auto* memory = Memory();
   const uint32_t input = r31.u32;
   if (!memory || !Readable(memory, input + 64, 16)) {
     return;
   }
+  BurstLimitButtonMapInput(memory, input);
   BurstLimitOnlineDelayMaskInput(memory, input);
   BurstLimitTrainingInput(memory, input);
   if (!REXCVAR_GET(ki_charge)) {
@@ -633,7 +635,7 @@ void BurstLimitKiChargeInput(PPCRegister& r31) {
   const uint32_t base = kPads + pad * kPadSize;
   const uint32_t buttons = Load<uint32_t>(memory, base) | Load<uint32_t>(memory, base + 16);
   static bool logged[2] = {};
-  const bool l3 = (buttons & kButtonL3) && !(buttons & kButtonR3);
+  const bool l3 = BurstLimitButtonMapKiCharge(memory, input, buttons);
   if (l3) {
     Store<uint64_t>(memory, input + 64, Load<uint64_t>(memory, input + 64) | kChargeBit);
   }

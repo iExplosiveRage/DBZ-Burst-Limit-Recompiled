@@ -142,6 +142,12 @@ std::string BurstLimitModsOnlineTag();
 // burstlimit_online.cpp: a short message on the screen.
 void BurstLimitOnlineGameNotice(const std::string& text, double seconds);
 
+// burstlimit_forms.cpp: a side's Goku starts as Super Saiyan 4.
+bool BurstLimitGokuSelectsSsj4(uint32_t side);
+// ... and its Vegeta in his 4th form.
+bool BurstLimitVegetaSelectsExtra(uint32_t side);
+uint32_t BurstLimitFormsArst(uint32_t path);
+
 namespace {
 
 // The match request ([0x841B5138]): 0x50 bytes per player, +0 u16 character,
@@ -438,6 +444,26 @@ std::array<int, 2> g_last_pick{-1, -1};
 std::array<std::array<uint32_t, kPageSlots>, 2> g_page_colours{};
 // The select pictures' build (texture handles change with each).
 uint32_t g_art_build = 0;
+
+// A character's pictures while he starts in an added form (Goku's Super Saiyan
+// 4, Vegeta's 4th form): shown in place of his own card and big picture in
+// UICHS_TOP.NUT. Handles of their own that never change (the served file is
+// part of the online tag).
+struct FormArt {
+  // The game's own textures of the character.
+  uint32_t character;
+  uint32_t portrait_width;
+  uint16_t own_portrait, own_card;
+  // A sprite of its own on the mirrored right-side picture (the turtle mark on
+  // Goku's gi, 64x64): an empty texture stands in for it. -1 none.
+  int own_mark;
+  uint32_t handles;
+  std::string card_art, portrait_art;
+  // (With a big picture and a mark, the empty texture is the one after it.)
+  int card_texture = -1, portrait_texture = -1;
+};
+std::array<FormArt, 2> g_form_arts{{{0, 396, 0, 2, 1, 0x8DF0}, {3, 368, 7, 8, -1, 0x8DF3}}};
+constexpr uint32_t kGokuMarkSize = 64;
 // The side the next full picture after the picks is loaded for (set by
 // BurstLimitSlotsUicmnSide, used once; -1 none).
 int g_uicmn_side = -1;
@@ -1717,7 +1743,29 @@ std::string BurstLimitSlotsArtKey() {
       key += *path + "|" + std::to_string(size) + "|" + std::to_string(time) + ";";
     }
   }
+  for (const std::string* path : {&g_form_arts[0].card_art, &g_form_arts[0].portrait_art,
+                                  &g_form_arts[1].card_art, &g_form_arts[1].portrait_art}) {
+    if (!path->empty()) {
+      any = true;
+      std::error_code ec;
+      const std::filesystem::path file(std::u8string(path->begin(), path->end()));
+      const auto size = std::filesystem::file_size(file, ec);
+      const auto time = std::filesystem::last_write_time(file, ec).time_since_epoch().count();
+      key += "form:" + *path + "|" + std::to_string(size) + "|" + std::to_string(time) + ";";
+    }
+  }
   return any ? key : std::string();
+}
+
+// For burstlimit_mods.cpp: an added form's select pictures ("" none).
+void BurstLimitSlotsSetFormArt(int which, const std::string& card, const std::string& portrait) {
+  std::lock_guard<std::mutex> lock(g_mutex);
+  FormArt& art = g_form_arts[which];
+  if (art.card_art != card || art.portrait_art != portrait) {
+    art.card_art = card;
+    art.portrait_art = portrait;
+    art.card_texture = art.portrait_texture = -1;
+  }
 }
 
 // For burstlimit_mods.cpp: each slot's select textures (card, big picture;
@@ -1729,6 +1777,9 @@ std::vector<std::pair<int, int>> BurstLimitSlotsArtTextures() {
   for (const Slot& slot : g_slots) {
     textures.push_back({slot.card_texture, slot.portrait_texture});
   }
+  for (const FormArt& art : g_form_arts) {  // the last ones
+    textures.push_back({art.card_texture, art.portrait_texture});
+  }
   return textures;
 }
 void BurstLimitSlotsSetArtTextures(const std::vector<std::pair<int, int>>& textures) {
@@ -1736,6 +1787,13 @@ void BurstLimitSlotsSetArtTextures(const std::vector<std::pair<int, int>>& textu
   for (size_t k = 0; k < g_slots.size() && k < textures.size(); ++k) {
     g_slots[k].card_texture = textures[k].first;
     g_slots[k].portrait_texture = textures[k].second;
+  }
+  if (textures.size() >= g_form_arts.size()) {
+    const size_t first = textures.size() - g_form_arts.size();
+    for (size_t k = 0; k < g_form_arts.size(); ++k) {
+      g_form_arts[k].card_texture = textures[first + k].first;
+      g_form_arts[k].portrait_texture = textures[first + k].second;
+    }
   }
 }
 
@@ -1746,6 +1804,9 @@ bool BurstLimitSlotsSelectArt(const std::vector<uint8_t>& nut, std::vector<uint8
   std::lock_guard<std::mutex> lock(g_mutex);
   for (Slot& slot : g_slots) {
     slot.card_texture = slot.portrait_texture = -1;
+  }
+  for (FormArt& art : g_form_arts) {
+    art.card_texture = art.portrait_texture = -1;
   }
   if (nut.size() < 16 || std::memcmp(nut.data(), "NTXR", 4) != 0 || nut[4] != 1) {
     if (!g_slots.empty()) {
@@ -1793,7 +1854,32 @@ bool BurstLimitSlotsSelectArt(const std::vector<uint8_t>& nut, std::vector<uint8
                   slot.code, slot.card_texture, slot.portrait_texture);
     }
   }
+  for (FormArt& art : g_form_arts) {
+    std::vector<uint8_t> entry;
+    if (!art.card_art.empty() && ArtEntry(art.card_art, kCardWidth, kCardHeight, art.handles, entry)) {
+      out.insert(out.end(), entry.begin(), entry.end());
+      art.card_texture = int(count++);
+    }
+    if (!art.portrait_art.empty() &&
+        ArtEntry(art.portrait_art, art.portrait_width, kPortraitHeight, art.handles + 1, entry)) {
+      out.insert(out.end(), entry.begin(), entry.end());
+      art.portrait_texture = int(count++);
+      if (art.own_mark >= 0) {
+        entry = NutEntry(std::vector<uint8_t>(kGokuMarkSize * kGokuMarkSize * 4, 0), kGokuMarkSize,
+                         kGokuMarkSize, art.handles + 2);
+        out.insert(out.end(), entry.begin(), entry.end());
+        ++count;
+      }
+    }
+    if (art.card_texture >= 0 || art.portrait_texture >= 0) {
+      REXLOG_INFO("Added form's select pictures (character {}): card texture {}, big picture texture {}",
+                  art.character, art.card_texture, art.portrait_texture);
+    }
+  }
   if (count == first || count > 0xFFFF) {
+    for (FormArt& art : g_form_arts) {
+      art.card_texture = art.portrait_texture = -1;
+    }
     for (Slot& slot : g_slots) {
       slot.card_texture = slot.portrait_texture = -1;
     }
@@ -1881,8 +1967,15 @@ void BurstLimitSlotsRecord(PPCRegister& r21, PPCRegister& r24) {
 // Mid-asm hook at 0x8218B8F4 in sub_8218B818 (a costume's model and skeleton
 // for a form), bl sub_82123218: r5 = the record, r11 = the model index * 64,
 // r21 = the model's path, r24 = the skeleton's, r28 = the player.
+bool BurstLimitGokuFormModel(PPCRegister& r5, PPCRegister& r11, PPCRegister& r21,
+                             PPCRegister& r24);
+
 void BurstLimitSlotsModel(PPCRegister& r5, PPCRegister& r11, PPCRegister& r21, PPCRegister& r24,
                           PPCRegister& r28) {
+  // burstlimit_forms.cpp: Goku's Super Saiyan 2 model (index 3).
+  if (BurstLimitGokuFormModel(r5, r11, r21, r24)) {
+    return;
+  }
   auto* memory = GuestMemory();
   if (!memory || !r5.u32) {
     return;
@@ -1991,9 +2084,11 @@ void BurstLimitSlotsEffectModels2(PPCRegister& r4) {
   SwapPath(r4, 1, kEffectModels);
 }
 void BurstLimitSlotsArst1(PPCRegister& r4) {
+  r4.u64 = BurstLimitFormsArst(r4.u32);
   SwapPath(r4, 0, kArst);
 }
 void BurstLimitSlotsArst2(PPCRegister& r4) {
+  r4.u64 = BurstLimitFormsArst(r4.u32);
   SwapPath(r4, 1, kArst);
 }
 
@@ -2724,12 +2819,54 @@ void BurstLimitSlotsRandom(PPCRegister& r30) {
 // sprite's texture back to its part's every frame): r30 = the object. On a
 // side showing the page, the extra characters' cards and big picture show
 // their own textures.
+// A side whose character starts in an added form (`on`): that form's card and
+// big picture. The cards keep their texture between frames (unlike the big
+// picture), so his usual one is put back when it's off.
+void ShowFormArt(rex::memory::Memory* memory, uint32_t object, uint32_t side, const FormArt& art,
+                 bool on) {
+  const uint32_t cards = R32(memory, kSelectGlobals + kGlobalsCards + side * 4);
+  const uint32_t length = std::min(R32(memory, object + kObjectLength + side * 4), kListSize);
+  for (uint32_t i = 0; cards && art.card_texture >= 0 && i < length; ++i) {
+    const uint32_t card = R32(memory, cards + i * kCardRecord);
+    const uint16_t own = uint16_t(art.card_texture);
+    if (on && R32(memory, ListAddress(object, side, i)) == art.character) {
+      Retarget(memory, card, art.own_card, own);
+    } else {
+      Retarget(memory, card, own, art.own_card);
+    }
+  }
+  const uint32_t context = R32(memory, object + kObjectContext);
+  if (!on || art.portrait_texture < 0 || !context ||
+      R16(memory, kSelectGlobals + kGlobalsShown + side * 2) != art.character) {
+    return;
+  }
+  const uint32_t layer = context + kContextOffset + kLayers +
+                         (R32(memory, object + kObjectLayer) + kPortraitLayer + side) *
+                             kLayerStride;
+  RetargetTree(memory, R32(memory, layer + kLayerSprite), art.own_portrait,
+               uint16_t(art.portrait_texture));
+  if (art.own_mark >= 0) {
+    RetargetTree(memory, R32(memory, layer + kLayerSprite), uint16_t(art.own_mark),
+                 uint16_t(art.portrait_texture + 1));
+  }
+}
+
 void BurstLimitSlotsSelectDraw(PPCRegister& r30) {
   const uint32_t object = r30.u32;
+  // (Read before g_mutex, as the mods code calls in here with its own lock.)
+  const bool on[2][2] = {{BurstLimitGokuSelectsSsj4(0), BurstLimitGokuSelectsSsj4(1)},
+                         {BurstLimitVegetaSelectsExtra(0), BurstLimitVegetaSelectsExtra(1)}};
   std::lock_guard<std::mutex> lock(g_mutex);
   auto* memory = GuestMemory();
-  if (!memory || !object || object != g_select.object ||
-      (!g_select.sides[0].active && !g_select.sides[1].active)) {
+  if (!memory || !object || object != g_select.object) {
+    return;
+  }
+  for (uint32_t side = 0; side < 2; ++side) {
+    for (size_t k = 0; k < g_form_arts.size(); ++k) {
+      ShowFormArt(memory, object, side, g_form_arts[k], on[k][side] && !g_select.sides[side].active);
+    }
+  }
+  if (!g_select.sides[0].active && !g_select.sides[1].active) {
     return;
   }
   for (uint32_t side = 0; side < 2; ++side) {
@@ -2787,10 +2924,21 @@ void BurstLimitSlotsTint(PPCRegister& r7, PPCRegister& r9, PPCRegister& r11) {
 // pick): r11 = the character's list ({count, (text, ultimate) x n}), r29 =
 // the character, r31 = the side. An extra character with ultimates in its
 // slot.toml: its own list.
+// burstlimit_ultimates.cpp: Goku's Dragon Fist row.
+void BurstLimitGokuUltimateWindow(PPCRegister& r11, uint32_t character, uint32_t side,
+                                  bool slot_picked);
+void BurstLimitGokuUltimateFlags(uint32_t block, uint32_t side);
+void BurstLimitGokuUltimateRowName(uint32_t row, uint32_t at, uint32_t side);
+void BurstLimitGokuUltimateConfirmName(PPCRegister& r3, uint32_t side_character_field);
+
 void BurstLimitSlotsUltimates(PPCRegister& r11, PPCRegister& r29, PPCRegister& r31) {
   const uint32_t side = r31.u32;
   if (side > 1) {
     return;
+  }
+  {
+    const int pick = g_select.pick[side];
+    BurstLimitGokuUltimateWindow(r11, r29.u32, side, pick >= 0 && pick < int(g_slots.size()));
   }
   std::lock_guard<std::mutex> lock(g_mutex);
   g_select.ultimate_window[side] = -1;
@@ -2818,6 +2966,7 @@ void BurstLimitSlotsUltimates(PPCRegister& r11, PPCRegister& r29, PPCRegister& r
 // the name becomes "???" (text 36), no bar cost, not selectable) and +19..+21
 // its NEW mark. An extra character's own list: all unlocked, none NEW.
 void BurstLimitSlotsUltimatesUnlock(PPCRegister& r19, PPCRegister& r31) {
+  BurstLimitGokuUltimateFlags(r19.u32, r31.u32);
   auto* memory = GuestMemory();
   const uint32_t side = r31.u32;
   if (!memory || side > 1) {
@@ -2835,6 +2984,7 @@ void BurstLimitSlotsUltimatesUnlock(PPCRegister& r19, PPCRegister& r31) {
 // of entry r27 of the side's (r31) list was just stored at [r29]. An extra
 // character's entry with a name of its own: that one.
 void BurstLimitSlotsUltimateName(PPCRegister& r27, PPCRegister& r29, PPCRegister& r31) {
+  BurstLimitGokuUltimateRowName(r27.u32, r29.u32, r31.u32);
   auto* memory = GuestMemory();
   const uint32_t side = r31.u32;
   if (!memory || side > 1) {
@@ -2862,6 +3012,7 @@ void BurstLimitSlotsConfirmUltimateName(PPCRegister& r3, PPCRegister& r29) {
   if (!memory || side < 0) {
     return;
   }
+  BurstLimitGokuUltimateConfirmName(r3, r29.u32);
   std::lock_guard<std::mutex> lock(g_mutex);
   const int index = PickedSlot(memory, uint32_t(side));
   if (index < 0) {

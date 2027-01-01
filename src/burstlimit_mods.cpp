@@ -1,6 +1,7 @@
 // Mods: packs of replacement game files, switched on or off in a "Mods" entry
-// added to the main menu under Options. (The "Exit Game" entry under it,
-// burstlimit_exit.cpp, is added and confirmed by the same hooks and panel.)
+// added to the main menu under Options. (The "Controller" and "Exit Game"
+// entries under it, burstlimit_buttonmap.cpp and burstlimit_exit.cpp, are
+// added by the same hooks.)
 //
 // A mod is a folder in <burstlimit.exe folder>\mods\. Its files are named
 // like the files inside the game's archive LONG2DATA_US.CPK (e.g.
@@ -75,6 +76,9 @@
 #include <fmt/format.h>
 #include <imgui.h>
 
+#include "burstlimit_modstage.h"
+#include "burstlimit_modstage_menu.h"
+
 #include <rex/cvar.h>
 #include <rex/filesystem.h>
 #include <rex/filesystem/file_overlay.h>
@@ -89,6 +93,7 @@
 #include <rex/ui/immediate_drawer.h>
 #include <rex/ui/overlay/overlay_text.h>
 
+#include "burstlimit_buttonmap.h"
 #include "burstlimit_cpk.h"
 
 REXCVAR_DEFINE_BOOL(mods_enabled, true, "Patches",
@@ -107,10 +112,15 @@ void BurstLimitSlotsReload(const std::vector<std::filesystem::path>& folders,
 // relative to the mod folder, upper case).
 void BurstLimitSlotsDeclared(const std::filesystem::path& folder, std::vector<std::string>& archive,
                              std::vector<std::string>& other);
+// burstlimit_forms.cpp: new archive names for Goku's Super Saiyan 2 model, and
+// (before the game reads the archive) which of them it serves.
+void BurstLimitFormsDeclared(std::vector<std::string>& archive);
+void BurstLimitFormsArchive(const std::function<bool(const std::string&)>& served);
 // burstlimit_slots.cpp: the character select's textures (UICHS_TOP.NUT) with
 // the extra characters' pictures appended, and what they're made from.
 bool BurstLimitSlotsSelectArt(const std::vector<uint8_t>& nut, std::vector<uint8_t>& out);
 std::string BurstLimitSlotsArtKey();
+void BurstLimitSlotsSetFormArt(int which, const std::string& card, const std::string& portrait);
 std::vector<std::pair<int, int>> BurstLimitSlotsArtTextures();
 void BurstLimitSlotsSetArtTextures(const std::vector<std::pair<int, int>>& textures);
 // burstlimit_slots.cpp, with the slots just read: the files they make
@@ -129,9 +139,16 @@ constexpr const char* kListFile = "mods.toml";
 constexpr const char* kInfoFile = "mod.toml";
 // A mod's extra character slots (burstlimit_slots.cpp reads it).
 constexpr const char* kSlotFile = "slot.toml";
+constexpr const char* kStageFile = "stage.toml";
 // The character select's textures: the extra characters' pictures are
 // appended to it.
 constexpr const char* kSelectArtFile = "/FIX/UICHS_TOP.NUT";
+// Super Saiyan 4 Goku's own card (512x120) and big picture (396x720) on the
+// character select, in the folder of the mod that brings the form.
+// (card, big picture; the order of burstlimit_slots.cpp's g_form_arts)
+constexpr const char* kFormArtFiles[2][2] = {
+    {"select/GOK_SSJ4_CARD.png", "select/GOK_SSJ4_BIG.png"},     // Goku's Super Saiyan 4
+    {"select/VGT_EXTRA_CARD.png", "select/VGT_EXTRA_BIG.png"}};  // Vegeta's 4th form
 
 // ---------------------------------------------------------------- helpers
 
@@ -985,6 +1002,7 @@ struct ModFile {
 struct Mod {
   std::string folder;
   std::string name, author, version, description;
+  std::map<std::string, std::string> stage;  // its stage.toml (burstlimit_modstage.cpp)
   std::vector<ModFile> files;         // replacing game files, or adding new ones
   std::vector<std::string> unknown;   // matching no game file (ignored)
   bool loaded = false;  // on at this start: its files are in the game now
@@ -1114,6 +1132,27 @@ void ScanMods(ModsState& state, const Archive* archive) {
     // names, and pictures the slots read themselves.
     std::vector<std::string> declared, pictures;
     BurstLimitSlotsDeclared(folder, declared, pictures);
+    BurstLimitFormsDeclared(declared);
+    for (const auto& files : kFormArtFiles) {
+      pictures.push_back(Upper(files[0]));
+      pictures.push_back(Upper(files[1]));
+    }
+    // ... and the files of a stage of its own (stage.toml).
+    std::string stage_text;
+    if (ReadText(folder / kStageFile, stage_text)) {
+      mod.stage = ParseToml(stage_text);
+      for (const std::string& name : BurstLimitModStageMenuFiles(mod.stage)) {
+        pictures.push_back(Upper(name));
+      }
+      for (const std::string& name : BurstLimitModStageFiles(mod.stage)) {
+        declared.push_back(Upper(name));
+      }
+      for (const char* key : {"picture", "music"}) {
+        if (auto it = mod.stage.find(key); it != mod.stage.end()) {
+          pictures.push_back(Upper(it->second));
+        }
+      }
+    }
     const auto is_declared = [&declared](const std::string& name) {
       return std::any_of(declared.begin(), declared.end(), [&name](const std::string& pattern) {
         size_t i = 0, j = 0;
@@ -1139,7 +1178,8 @@ void ScanMods(ModsState& state, const Archive* archive) {
       ModFile file;
       file.path = it->path();
       file.relative = PathUtf8(it->path().lexically_relative(folder));
-      if (Upper(file.relative) == Upper(kInfoFile) || Upper(file.relative) == Upper(kSlotFile)) {
+      if (Upper(file.relative) == Upper(kInfoFile) || Upper(file.relative) == Upper(kSlotFile) ||
+          Upper(file.relative) == Upper(kStageFile)) {
         continue;
       }
       const std::string upper = Upper(file.relative);
@@ -1578,16 +1618,24 @@ bool SameFile(const std::filesystem::path& a, const std::filesystem::path& b) {
 constexpr uint32_t kListItems = 3524;   // the items' container: +0 count
 constexpr uint32_t kListCursor = 3592;
 constexpr uint32_t kModsItem = 6;       // after Options (5)
-constexpr uint32_t kExitItem = 7;       // "Exit Game" after Mods (burstlimit_exit.cpp)
+constexpr uint32_t kControllerItem = 7; // "Controller" after Mods (burstlimit_buttonmap.cpp)
+constexpr uint32_t kExitItem = 8;       // "Exit Game", the last one (burstlimit_exit.cpp)
 constexpr uint32_t kOptionsItem = 5;
 // The description box keeps the id of the message it shows (and skips the
 // same id); the main menu's are 7-12, so this one can't clash.
-constexpr uint32_t kModsHelpId = 0x4D4F44;
-constexpr uint32_t kExitHelpId = 0x455849;
-constexpr const char16_t* kModsLabel = u"Mods";
-constexpr const char16_t* kModsHelp = u"Turn mods on or off.";
-constexpr const char16_t* kExitLabel = u"Exit Game";
-constexpr const char16_t* kExitHelp = u"Close the game.";
+struct AddedItem {
+  uint32_t item;
+  uint32_t help_id;
+  const char16_t* label;
+  const char16_t* help;
+  uint32_t label_text = 0;  // guest copies
+  uint32_t help_text = 0;
+};
+AddedItem g_added[] = {
+    {kModsItem, 0x4D4F44, u"Mods", u"Turn mods on or off."},
+    {kControllerItem, 0x435452, u"Controller", u"Choose what each button does in a fight."},
+    {kExitItem, 0x455849, u"Exit Game", u"Close the game."},
+};
 
 std::atomic<uint32_t> g_main_list{0};
 std::atomic<bool> g_open_request{false};
@@ -1612,7 +1660,6 @@ void PlayMenuSound(uint32_t sound) {
     g_sounds.push_back(sound);
   }
 }
-uint32_t g_label = 0, g_help = 0, g_exit_label = 0, g_exit_help = 0;
 bool g_adding = false;
 
 rex::memory::Memory* GuestMemory() {
@@ -1798,6 +1845,12 @@ void MapMods(ModsState& state, const std::vector<bool>& on) {
   for (size_t m = 0; m < state.mods.size(); ++m) {
     state.mods[m].loaded = on[m] && !state.mods[m].files.empty();
   }
+  BurstLimitModStageClear();
+  for (size_t m = 0; m < state.mods.size(); ++m) {
+    if (on[m] && !state.mods[m].stage.empty()) {
+      BurstLimitModStageSet(state.directory / std::filesystem::u8path(state.mods[m].folder), state.mods[m].stage);
+    }
+  }
   // The extra character slots (slot.toml) of the mods in use: read while the
   // game hasn't read the archive yet, like the new names their files use.
   std::vector<std::string> slot_folders;
@@ -1819,6 +1872,9 @@ void MapMods(ModsState& state, const std::vector<bool>& on) {
     BurstLimitSlotsReload(paths, [&archive, &names](const std::string& path) {
       const std::string name = Upper(path);
       return archive.by_path.count(name) != 0 || names.count(name) != 0;
+    });
+    BurstLimitFormsArchive([&names](const std::string& path) {
+      return names.count(Upper(path)) != 0;
     });
     // The files they make themselves, under new names (a piece made before
     // with the same contents is served again in its place).
@@ -1860,6 +1916,20 @@ void MapMods(ModsState& state, const std::vector<bool>& on) {
   } else if (slot_folders != state.slot_folders) {
     REXLOG_INFO("Slots: the extra characters of the mods switched now change the next time the "
                 "game starts");
+  }
+  // The added forms' select pictures (the last mod in use that has them).
+  for (int which = 0; which < 2; ++which) {
+    std::string art[2];
+    for (const Mod& mod : state.mods) {
+      for (int k = 0; k < 2; ++k) {
+        std::error_code ec;
+        const std::filesystem::path file = state.directory / mod.folder / kFormArtFiles[which][k];
+        if (mod.loaded && std::filesystem::is_regular_file(file, ec)) {
+          art[k] = PathUtf8(file);
+        }
+      }
+    }
+    BurstLimitSlotsSetFormArt(which, art[0], art[1]);
   }
   // Their select pictures, appended to the character select's textures.
   if (AddSelectArt(state, archive, rows)) {
@@ -1988,94 +2058,98 @@ namespace {
 // ---------------------------------------------------------------- hooks
 
 // Mid-asm hook at 0x8224F7B0 in sub_8224F690 (the main menu's list is made:
-// r30 = the list, its 6 items just added), before it's measured: adds "Mods"
-// by running the last add again (bl sub_82288A70 at 0x8224F7AC with r3 = the
-// list, r4 = the text), which comes back here.
-// Then "Exit Game" after it the same way (the add comes back here once more
-// with 7 items).
+// r30 = the list, its 6 items just added), before it's measured: adds "Mods",
+// "Controller" and "Exit Game" by running the last add again (bl sub_82288A70
+// at 0x8224F7AC with r3 = the list, r4 = the text), which comes back here with
+// one more item each time.
 bool BurstLimitModsMenuAddItem(PPCRegister& r3, PPCRegister& r4, PPCRegister& r30) {
   auto* memory = GuestMemory();
   if (!memory || !r30.u32) {
     g_adding = false;
     return false;
   }
-  if (!g_label) {
-    g_label = GuestText(memory, kModsLabel);
-  }
-  if (!g_exit_label) {
-    g_exit_label = GuestText(memory, kExitLabel);
-  }
-  const uint32_t items = R32(memory, r30.u32 + kListItems);
-  const uint32_t count = items ? R32(memory, items) : 0;
-  if (g_adding) {
-    // Back from adding Mods: Exit Game next; back from that: done.
-    if (count != kExitItem || !g_exit_label) {
+  for (AddedItem& added : g_added) {
+    if (!added.label_text) {
+      added.label_text = GuestText(memory, added.label);
+    }
+    if (!added.label_text) {
       g_adding = false;
       return false;
     }
-    REXLOG_INFO("Main menu: Exit Game entry added (list {:08X})", r30.u32);
-    r3.u64 = r30.u32;
-    r4.u64 = g_exit_label;
-    return true;
   }
-  if (!g_label || !g_exit_label || count != kModsItem) {
-    return false;
+  const uint32_t items = R32(memory, r30.u32 + kListItems);
+  const uint32_t count = items ? R32(memory, items) : 0;
+  if (!g_adding) {
+    if (count != kModsItem) {
+      return false;
+    }
+    g_main_list.store(r30.u32, std::memory_order_relaxed);
+    g_adding = true;
   }
-  g_main_list.store(r30.u32, std::memory_order_relaxed);
-  g_adding = true;
-  REXLOG_INFO("Mods menu: entry added to the main menu (list {:08X})", r30.u32);
-  r3.u64 = r30.u32;
-  r4.u64 = g_label;
-  return true;
+  for (const AddedItem& added : g_added) {
+    if (added.item == count) {
+      REXLOG_INFO("Main menu: entry {} added (list {:08X})", count, r30.u32);
+      r3.u64 = r30.u32;
+      r4.u64 = added.label_text;
+      return true;
+    }
+  }
+  g_adding = false;  // back from the last one
+  return false;
 }
 
 // Mid-asm hook at 0x82251278 in sub_82251108 (the main menu, the cursor moved:
 // r30 = the item): the pictures and the slogan behind the list come from
-// 6-entry tables - Mods and Exit Game keep Options' ones.
+// 6-entry tables - the added entries keep Options' ones.
 void BurstLimitModsMenuArtCursor(PPCRegister& r30) {
-  if (r30.s32 == int32_t(kModsItem) || r30.s32 == int32_t(kExitItem)) {
-    r30.u64 = kOptionsItem;
+  for (const AddedItem& added : g_added) {
+    if (r30.u32 == added.item) {
+      r30.u64 = kOptionsItem;
+      return;
+    }
   }
 }
 
 // Mid-asm hook at 0x82251794 in sub_82251108 (r3 = the item, picking its
-// description, only for items 0-5): Mods gets its own (jumps to 0x822517B4
-// with r30 = its id, r3 = 0).
+// description, only for items 0-5): the added entries get their own (jumps to
+// 0x822517B4 with r30 = its id, r3 = 0).
 bool BurstLimitModsMenuHelpIndex(PPCRegister& r3, PPCRegister& r30) {
-  if (r3.u32 != kModsItem && r3.u32 != kExitItem) {
-    return false;
+  for (const AddedItem& added : g_added) {
+    if (r3.u32 == added.item) {
+      r30.u64 = added.help_id;
+      r3.u64 = 0;
+      return true;
+    }
   }
-  r30.u64 = r3.u32 == kModsItem ? kModsHelpId : kExitHelpId;
-  r3.u64 = 0;
-  return true;
+  return false;
 }
 
 // Mid-asm hook at 0x822517C8 in sub_82251108, before the description's text
-// is looked up (bl sub_822803E0, r30 = its id): Mods' text (jumps to
-// 0x822517CC with r3 = it).
+// is looked up (bl sub_822803E0, r30 = its id): the added entries' text (jumps
+// to 0x822517CC with r3 = it).
 bool BurstLimitModsMenuHelpText(PPCRegister& r3, PPCRegister& r30) {
-  if (r30.u32 != kModsHelpId && r30.u32 != kExitHelpId) {
-    return false;
+  for (AddedItem& added : g_added) {
+    if (r30.u32 != added.help_id) {
+      continue;
+    }
+    auto* memory = GuestMemory();
+    if (memory && !added.help_text) {
+      added.help_text = GuestText(memory, added.help);
+    }
+    if (!added.help_text) {
+      return false;
+    }
+    r3.u64 = added.help_text;
+    return true;
   }
-  auto* memory = GuestMemory();
-  if (!memory) {
-    return false;
-  }
-  uint32_t& text = r30.u32 == kModsHelpId ? g_help : g_exit_help;
-  if (!text) {
-    text = GuestText(memory, r30.u32 == kModsHelpId ? kModsHelp : kExitHelp);
-  }
-  if (!text) {
-    return false;
-  }
-  r3.u64 = text;
-  return true;
+  return false;
 }
 
 // Mid-asm hook at 0x8228E8DC in sub_8228DDA0 (a list's input, its cursor
 // on an item: beq when the confirm button isn't pressed, r31 = the list). A
 // on Mods opens the Mods panel instead of confirming the main menu; A on
-// Exit Game opens it as the "Exit the game?" question.
+// Exit Game opens it as the "Exit the game?" question; A on Controller opens
+// the button screen.
 void BurstLimitModsMenuConfirm(PPCCRRegister& cr6, PPCRegister& r31) {
   if (cr6.eq) {
     return;
@@ -2085,11 +2159,15 @@ void BurstLimitModsMenuConfirm(PPCCRRegister& cr6, PPCRegister& r31) {
     return;
   }
   const uint32_t cursor = R32(memory, r31.u32 + kListCursor);
-  if (cursor != kModsItem && cursor != kExitItem) {
+  if (cursor != kModsItem && cursor != kControllerItem && cursor != kExitItem) {
     return;
   }
   cr6.eq = 1;
   if (g_open_request.load()) {
+    return;
+  }
+  if (cursor == kControllerItem) {
+    BurstLimitOpenButtonScreen("the main menu");
     return;
   }
   g_exit_request.store(cursor == kExitItem);
@@ -2190,9 +2268,15 @@ void BurstLimitModsSetup(const std::filesystem::path& exe_directory,
   MapMods(state, on);
   // The game reads the TOC from the file at boot: nothing to patch in memory.
   state.pending_rows.clear();
+  // The music archive too: a mod's stage can have music of its own.
+  const std::filesystem::path music_path = game_data_root / "LONG2DATA" / "SOUND" / "ADX" / "BGM.AFS";
+  const auto music = BurstLimitModMusicArchive(music_path);
   rex::filesystem::SetFileOverlayProvider(
-      [overlay, archive_path = state.archive_path](const std::filesystem::path& host_path)
+      [overlay, archive_path = state.archive_path, music, music_path](const std::filesystem::path& host_path)
           -> std::shared_ptr<rex::filesystem::FileOverlay> {
+        if (music && Upper(PathUtf8(host_path.filename())) == "BGM.AFS" && SameFile(host_path, music_path)) {
+          return music;
+        }
         if (Upper(PathUtf8(host_path.filename())) != kArchiveName ||
             !SameFile(host_path, archive_path)) {
           return nullptr;
@@ -3424,4 +3508,45 @@ std::unique_ptr<rex::ui::ImGuiDialog> BurstLimitCreateModsPanel(
     const std::filesystem::path& game_data_root,
     std::function<void(std::function<void()>)> defer) {
   return std::make_unique<ModsPanel>(drawer, immediate_drawer, game_data_root, std::move(defer));
+}
+
+// Whether a mod in use (loaded at this start) replaces a file of that name
+// (upper case, e.g. "BCGOKM0.AMB").
+bool BurstLimitModsReplacesFile(const std::string& name) {
+  ModsState& state = State();
+  std::lock_guard<std::mutex> lock(state.mutex);
+  for (const Mod& mod : state.mods) {
+    if (!mod.loaded) {
+      continue;
+    }
+    for (const ModFile& file : mod.files) {
+      const std::string upper = Upper(file.relative);
+      if (!file.rows.empty() && upper.size() >= name.size() &&
+          upper.compare(upper.size() - name.size(), name.size(), name) == 0) {
+        return true;
+      }
+    }
+  }
+  return false;
+}
+
+bool BurstLimitModsReadFile(const std::string& name, std::vector<uint8_t>& data) {
+  std::filesystem::path path;
+  {
+    ModsState& state = State();
+    std::lock_guard<std::mutex> lock(state.mutex);
+    for (const Mod& mod : state.mods) {
+      if (!mod.loaded) {
+        continue;
+      }
+      for (const ModFile& file : mod.files) {
+        const std::string upper = Upper(file.relative);
+        if (!file.rows.empty() && !file.ps3 && upper.size() >= name.size() &&
+            upper.compare(upper.size() - name.size(), name.size(), name) == 0) {
+          path = file.path;
+        }
+      }
+    }
+  }
+  return !path.empty() && ReadFile(path, data);
 }

@@ -63,6 +63,8 @@
 #include <rex/ppc/function.h>
 #include <rex/runtime.h>
 
+#include "burstlimit_modstage.h"
+
 REXCVAR_DEFINE_BOOL(stage_transitions, true, "Patches",
                     "Stage transitions: the short cinematic that sends the fight to the stage's aerial version after "
                     "a big hit. Off = the fight stays on its stage (the hit is a normal hit). Online, the host's "
@@ -142,6 +144,7 @@ bool BurstLimitStageTransitionsOn() {
     // Radmin / LAN (no lobby): nothing makes the two PCs agree - the game's default (as drama_pieces)
     if (!rex::net::online::IsLobbyMode()) return true;
   }
+  if (BurstLimitModStageActive() && !BurstLimitModStageHasAir()) return false;  // a mod's stage without an aerial version
   return REXCVAR_GET(stage_transitions);
 }
 
@@ -172,6 +175,11 @@ extern "C" REX_FUNC(sub_8214B2F8) {
   if (!m || stage < 0 || stage > 26) return;
   const uint32_t request = R32(m, kRequestPointer);
   const int32_t got = ctx.r3.s32;
+  if (BurstLimitModStageActive()) {  // a mod's stage: its own ground / aerial version, whatever the save has unlocked
+    ctx.r3.s64 = BurstLimitStageTransitionsOn() ? BurstLimitModStagePair(stage) : -1;
+    REXLOG_INFO("[Stage] mod stage: the stage paired with {} is {} (game: {})", stage, ctx.r3.s32, got);
+    return;
+  }
   if (g_training_transition.load() && g_training_target.load() >= 0 && !rex::net::IsGameSessionOpen()) {
     // Training+ Reset Location Ground: back to the fight's own ground stage (the story chain would give the
     // next ground stage after the aerial one: Namek's sky 25 -> Plains... 0).
@@ -318,6 +326,7 @@ int32_t BurstLimitStageCurrent() {
   return int32_t(R32(m, kFxManager + 100 + 4 * scene));
 }
 int32_t BurstLimitStagePartner(int32_t stage) {
+  if (BurstLimitModStageActive()) return BurstLimitModStagePair(stage);
   rex::memory::Memory* m = Mem();
   return (m && stage >= 0 && stage <= 26) ? ChainPair(m, stage) : -1;
 }

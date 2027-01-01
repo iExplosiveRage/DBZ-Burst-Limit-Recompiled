@@ -17,13 +17,19 @@
 // game doesn't use, pointed at textures 33-35 of UISTS_TOP.NUT, which no
 // sprite uses either; their pictures are put in those textures as the file
 // loads. The game has no names for them; theirs are below.
+// The art around the card (the figure, the word, the lines, the picture behind)
+// is the group's too; a mod's stage can have its own (burstlimit_modstage_menu.cpp).
 // Online the list stays as it is (the other side may not have the stages).
+// A mod's stage (burstlimit_modstage.cpp, stage 28 here) is a 4th entry, with
+// texture 32, the one the unused sprite has by itself.
 
 #include <algorithm>
 #include <atomic>
 #include <cstddef>
 #include <cstdint>
 #include <cstring>
+#include <string>
+#include <vector>
 
 #include <rex/cvar.h>
 #include <rex/logging.h>
@@ -32,6 +38,9 @@
 #include <rex/net/session.h>
 #include <rex/ppc/context.h>
 #include <rex/runtime.h>
+
+#include "burstlimit_modstage.h"
+#include "burstlimit_modstage_menu.h"
 
 // The new entries' pictures (made from screenshots of the stages):
 // kStageThumbs[i] for NMH_A, ETH_A, ETI_A - 540x236 DXT5 as the NUT keeps it,
@@ -50,14 +59,15 @@ REXCVAR_DEFINE_BOOL(extra_stages, true, "Patches",
 
 namespace {
 
-constexpr int32_t kExtraStages[3] = {6, 12, 22};  // NMH_A, ETH_A, ETI_A
+constexpr int kExtras = 4;
+constexpr int32_t kExtraStages[kExtras] = {6, 12, 22, int32_t(kModStage)};  // NMH_A, ETH_A, ETI_A, a mod's
 constexpr int32_t kStageRandom = 26;
 // The 6 entries the game sets up: 5 locations and RANDOM.
 constexpr int32_t kGameList[6] = {8, 24, 10, 14, 4, kStageRandom};
 // The unused 540x236 thumbnail sprite and the unused textures it can show.
 constexpr uint16_t kThumbnailSprite = 449;
 constexpr uint16_t kThumbnailSpriteTexture = 32;
-constexpr uint16_t kThumbnailTextures[3] = {33, 34, 35};
+constexpr uint16_t kThumbnailTextures[kExtras] = {33, 34, 35, 32};
 constexpr const char16_t* kNames[3] = {u"Dying Namek", u"Wasteland", u"Seaside Cliffs"};
 
 constexpr uint32_t kObjectCount = 152;
@@ -110,7 +120,7 @@ std::atomic<bool> g_thumb_mismatch_logged{false};
 
 // The stage select set up with the new entries (offline, extra_stages on).
 bool g_active = false;
-uint32_t g_names[3] = {};
+uint32_t g_names[kExtras] = {};
 // The big picture last made for a new entry (0 = it isn't one), and which.
 uint32_t g_preview_sprite = 0;
 int g_preview_extra = -1;
@@ -149,7 +159,7 @@ uint64_t Fnv1a64(const uint8_t* data, size_t size) {
 }
 
 int ExtraIndex(int32_t stage) {
-  for (int i = 0; i < 3; ++i) {
+  for (int i = 0; i < kExtras; ++i) {
     if (kExtraStages[i] == stage) {
       return i;
     }
@@ -178,6 +188,16 @@ void EnsureNames(rex::memory::Memory* memory) {
     }
     g_names[i] = address;
   }
+  // The mod's stage: its own name (up to 31 characters; plain ASCII).
+  if (!g_names[3]) {
+    g_names[3] = memory->SystemHeapAlloc(64);
+  }
+  if (g_names[3]) {
+    const std::string name = BurstLimitModStageName();
+    for (uint32_t c = 0; c < 32; ++c) {
+      W16(memory, g_names[3] + c * 2, c < 31 && c < name.size() ? uint8_t(name[c]) : 0);
+    }
+  }
 }
 
 // A card or the big picture of a new entry: the unused thumbnail sprite shows
@@ -201,6 +221,7 @@ void BurstLimitStagesInit(PPCRegister& r31) {
   g_active = false;
   g_preview_sprite = 0;
   g_preview_extra = -1;
+  BurstLimitModStageMenuInit();
   auto* memory = GuestMemory();
   const uint32_t object = r31.u32;
   if (!memory || !object || !REXCVAR_GET(extra_stages) || rex::net::IsGameSessionOpen()) {
@@ -214,18 +235,18 @@ void BurstLimitStagesInit(PPCRegister& r31) {
       return;
     }
   }
-  // The 3 stages, then RANDOM (it has to stay last).
-  const int32_t entries[4] = {kExtraStages[0], kExtraStages[1], kExtraStages[2], kStageRandom};
-  for (uint32_t i = 0; i < 4; ++i) {
-    W32(memory, object + kObjectStages + (5 + i) * 4, uint32_t(entries[i]));
+  // The 3 stages, a mod's, then RANDOM (it has to stay last).
+  const uint32_t extras = BurstLimitModStagePresent() ? 4 : 3;
+  for (uint32_t i = 0; i <= extras; ++i) {
+    W32(memory, object + kObjectStages + (5 + i) * 4, uint32_t(i < extras ? kExtraStages[i] : kStageRandom));
     W8(memory, object + kObjectLocked + 5 + i, 0);
     W8(memory, object + kObjectNew + 5 + i, 0);
   }
-  W32(memory, object + kObjectCount, 9);
-  W32(memory, object + kObjectNavigable, 9);
+  W32(memory, object + kObjectCount, 6 + extras);
+  W32(memory, object + kObjectNavigable, 6 + extras);
   EnsureNames(memory);
   g_active = true;
-  REXLOG_INFO("Stage select: the 3 story stages added (9 entries)");
+  REXLOG_INFO("Stage select: {} stages added ({} entries)", extras, 6 + extras);
 }
 
 // Mid-asm hook at 0x82233EAC, the end of sub_82233E78 (is stage r4 unlocked,
@@ -261,13 +282,14 @@ void BurstLimitStagesRefresh(PPCRegister& r18, PPCRegister& r31) {
       W8(memory, object + kObjectPartnerNew + i, 0);
     }
   }
-  // The pool has every stage and its partner: the new ones twice.
+  // The pool has every stage and its partner: the new ones twice. RANDOM
+  // keeps to the game's own stages: not a mod's.
   const uint32_t pool_count =
       std::min<uint32_t>(R32(memory, object + kObjectPoolCount), kObjectEntries);
   uint32_t kept = 0;
   for (uint32_t i = 0; i < pool_count; ++i) {
     const uint32_t stage = R32(memory, object + kObjectPool + i * 4);
-    bool seen = false;
+    bool seen = stage == kModStage;
     for (uint32_t j = 0; j < kept; ++j) {
       if (R32(memory, object + kObjectPool + j * 4) == stage) {
         seen = true;
@@ -309,6 +331,8 @@ void BurstLimitStagesCardTexture(PPCRegister& r3, PPCRegister& r27, PPCRegister&
 // Mid-asm hook after 0x82260920 in sub_82260710 (the big picture of the stage
 // under the cursor): r10 = its sprite from the stage's group, r25 = the stage.
 void BurstLimitStagesPreviewPart(PPCRegister& r10, PPCRegister& r25) {
+  // The animations around it are picked by now (the block's +0 to +14), and made right after.
+  BurstLimitModStageMenuPick(g_active && r25.u32 == kModStage);
   if (g_active && ExtraIndex(r25.s32) >= 0) {
     r10.u64 = kThumbnailSprite;
   }
@@ -401,6 +425,14 @@ void BurstLimitStagesThumbnailData(PPCRegister& r26, PPCRegister& r29, PPCRegist
     return;
   }
   const int extra = int(header[kThumbGidxByte]) - int(kThumbHeader[kThumbGidxByte]);
+  if (extra == -1) {  // texture 32: the picture of a mod's stage
+    const std::vector<uint8_t> picture = BurstLimitModStagePicture();
+    if (picture.size() == kThumbDataSize) {
+      std::memcpy(header + kThumbHeaderSize, picture.data(), kThumbDataSize);
+      REXLOG_INFO("Stage select: the mod stage's picture put in UISTS_TOP texture {}", r29.u32);
+    }
+    return;
+  }
   if (extra < 0 || extra >= 3 || !kStageThumbs[extra]) {
     return;
   }

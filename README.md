@@ -153,7 +153,11 @@ normal Windows program instead of inside an emulator.
   in `LONG2DATA_US.CPK` (for example `BCGOK002.NUX`); PlayStation 3 model mods are converted on the fly. Switches
   apply without restarting, from each file's next load. The game's archive itself is never changed. Online, rooms
   only match players with the same mods on. See [Mods](#mods).
-- **Exit Game** (since 0.7.3, #21): an **Exit Game** entry in the main menu, under Mods ("Exit the game?" No /
+- **Free button mapping** (since 0.8.7): choose what each controller button does in a fight - **Controller** in the main menu
+  (or F1 > GAME > Controller buttons) shows your controller with every button's action beside it. The same action
+  can be on several buttons (Guard on A and RB, ...), L3 and R3 can have actions too, a button can do nothing,
+  and both players have their own buttons. The menus and the keyboard keep theirs.
+- **Exit Game** (since 0.7.3, #21): an **Exit Game** entry in the main menu, the last one ("Exit the game?" No /
   Yes), and **Exit game** in F1 > GAME (A, then A again): closes the game like its window's close button, without
   Alt+F4.
 - **Drama sequences** (since 0.7.3, #21, `drama_pieces`, F1 > GAME, on by default): **Off** removes the Drama
@@ -194,7 +198,7 @@ normal Windows program instead of inside an emulator.
   other player transforms, a steady 60 FPS, crash fixes, a ping / delay line in the corner of online fights.
   0.8.2: stage transitions work again (no more repeating cinematic), an option / room rule to turn them off.
   0.8.3 - 0.8.5: no netcode changes (Training+ is offline only). 0.8.6: far fewer skips and jumps at a high ping,
-  no refused rewinds after a freeze, and clear messages when a match can't go on.
+  no refused rewinds after a freeze, and clear messages when a match can't go on. 0.8.7: no netcode changes.
 - **Smooth online fights** (`online_input_delay`): every frame's input is sent right away over a side channel
   and both PCs run it a fixed number of frames later (2-8, the host's choice), instead of the game's 3-frame
   packs - no slow motion while the ping stays under the delay. The guest takes the host's online settings, every
@@ -207,7 +211,8 @@ normal Windows program instead of inside an emulator.
   0.8.4: the dummy you control walks toward you when you push toward your fighter (like Tekken / SF6), Repeat
   Action (Mega Crush, Heavy Smash, Aura Spark, steps, dashes, Teleport, Teleport + Attack), After Hit Timing,
   Stun Gauge (Never Stun), Defense and Hit Property lines, a Training+ entry in the pause menu and Online Rooms
-  Watch. 0.8.5: Back + LB / RB picks the slot that Back + Y plays (issue #39).
+  Watch. 0.8.5: Back + LB / RB picks the slot that Back + Y plays (issue #39). 0.8.7: a position
+  reset keeps the forms both fighters are in.
 
   <img src="res/screenshots/training_practice.png" alt="Training+ panel" width="640">
 
@@ -222,6 +227,12 @@ normal Windows program instead of inside an emulator.
   a second page of the character select (**R2** / **L2**), with its own name, pictures, moves, voice and
   ultimate names. Tools for making them: [DBZ Burst Limit ModKit](https://github.com/iExplosiveRage/DBZ-Burst-Limit-ModKit).
   Since 0.7.1 they work **online** too (lobby matches): both players need the same mods.
+- **New stages and new forms from mods** (since 0.8.7, offline): a mod can add a whole **stage** to the stage
+  select, with its ground and aerial versions, name, picture and music, and a **new form** for Goku (Super
+  Saiyan 2, Super Saiyan 4) or Vegeta (a 4th form) with its own model, moves, aura, voice and select picture.
+  The files are described in [Mods](#mods); the game itself comes without any.
+- **Skip intro** (since 0.8.7, `skip_intro`, F1 > GAME, off by default): the game starts at the main menu, without
+  the logos, the opening movie and the title screen.
 - **Unlock everything** (since 0.7.1, F1 > GAME > Unlock everything, press A twice): a full 100% - all
   characters, forms, costumes, stages, modes, Z Chronicles episodes, Drama Pieces and trial records - while your
   own records, options and play time are kept. The save is backed up first (`.bak_unlock` next to it). Offline
@@ -418,6 +429,10 @@ cmake --preset win-amd64-relwithdebinfo -DREXGLUE_ENABLE_FIDELITYFX=ON
 
 The build copies `amd_fidelityfx_dx12.dll` next to `burstlimit.exe`; keep it there.
 
+The FidelityFX repository this downloads from is no longer public (January 2027). If the download fails, build without
+this option (FSR 1, CAS, FSR 3.1.5 / 4 and DLSS still work), or point
+`-DFETCHCONTENT_SOURCE_DIR_FIDELITYFX=C:/path/to/source` at a copy you already have.
+
 ### Optional: AMD FSR 4 / FSR 3.1.5 (scene upscaler)
 Configure with `-DREXGLUE_ENABLE_FSR_SDK=ON` (D3D12 only). The build downloads the files it needs from AMD's
 FidelityFX SDK v2.3.0 (headers plus AMD's signed `amd_fidelityfx_loader_dx12.dll` and
@@ -474,6 +489,7 @@ settings menu (F1). Any setting can also be passed on the command line, e.g. `--
   | Shift + arrows / Shift + WASD | D-pad | D-pad |
   | Numpad 8 4 6 2 | Right stick | Right stick |
 
+  Every controller button's action can be changed in **Main Menu > Controller** (or F1 > GAME > Controller buttons).
   Every key can be changed in **F1 > KEYBOARD** ("Default keys" puts them back). **Keyboard player: Player 2**
   makes the keyboard player 2 next to a controller (local Versus: press Enter when the game asks player 2 for a
   controller). Keyboard play off: `mnk_mode = false`.
@@ -597,6 +613,8 @@ lands, advantage = when the defender can act again minus when the attacker can (
 | `drama_pieces` | `true` | Drama Pieces during fights; `false` = none (opening / ending scenes stay). Online: the host's value is used by both. |
 | `ki_charge` | `false` | Hold L3 to charge Ki (Shin Budokai style). Online: the host's value is used by both. |
 | `ki_charge_rate` | `16` | Ki added per frame while charging (the gauge holds 3000). |
+| `button_a`, `_b`, `_x`, `_y`, `_lb`, `_rb`, `_lt`, `_rt`, `_l3`, `_r3` | `default` | What the button does in a fight (player 1): `guard`, `ki_blast`, `rush`, `smash`, `aura_spark`, `transform`, `blow_away`, `pursuit`, `ki_charge` (with `ki_charge` on), `none`, or `default` = as in the game's own Control Settings. Several buttons can have the same action. Player 2 of a local fight: `button_p2_a` ... `button_p2_r3`. |
+| `skip_intro` | `false` | Start at the main menu: no logos, opening movie or title screen; the save is loaded on the way. |
 | `mods_enabled` | `true` | Use the mods switched on in the Mods menu (`mods\mods.toml`). |
 | `online_branding` | `true` | "Online" instead of "Xbox LIVE" in the menus and the Online Battle title. |
 | `button_icons` | `auto` | Button icons in the game's prompts: `auto` (the controller in use - Xbox for an unknown pad - or the keys once the keyboard is used), `xbox` (Xbox Series), `playstation`, `switch` or `keyboard`. |
@@ -821,12 +839,40 @@ mods/
   only the paths `slot.toml` names may add to the archive), and R2 on the Versus / Training character select shows
   it. New names and extra characters change after a restart. Online (lobby matches, since 0.7.1) extra
   characters work when both players use the same mods.
+- A mod can add a **stage** with a `stage.toml` (since 0.8.7; offline, one added stage at a time). It runs as one of
+  the game's stages and brings its own files under new names:
+
+  ```toml
+  name = "My Stage"                              # on the stage select
+  base = "8"                                     # the game's ground stage it runs as: an even id, 0-24 (8 = Plains)
+  nux = "PAC/CMN/BG/BBMYST/BBMYST.NUX"           # ground version: model and scene
+  amb = "PAC/CMN/BG/BBMYST/BBMYST.AMB"
+  air_nux = "PAC/CMN/BG/BBMYSA/BBMYSA.NUX"       # aerial version (optional)
+  air_amb = "PAC/CMN/BG/BBMYSA/BBMYSA.AMB"
+  picture = "picture.bin"                        # its card: 540x236 DXT5
+  music = "MYSTAGE.AIX"                          # its own music (optional)
+  ```
+
+  All keys are at the top of `src/burstlimit_modstage.cpp`, the art around the card in
+  `src/burstlimit_modstage_menu.cpp`, the music format in `src/burstlimit_modmusic.cpp`.
+- A mod can add a **form** by bringing that form's model and skeleton (since 0.8.7; made and tested for offline
+  fights). RB transforms into it, and RB / LB on the character select start the fight in it:
+
+  | Form | Files in `PAC/CMN/CH/` | Settings |
+  |---|---|---|
+  | Goku, Super Saiyan 2 (after Super Saiyan) | `BCGOK/BCGOK003.NUX`, `.AMB` | `goku_ssj2` |
+  | Goku, Super Saiyan 4 (after Super Saiyan 2, which must be there too) | `BCGOK/BCGOK004.NUX`, `.AMB` | `goku_ssj4`, `goku_ssj4_aura`, `goku_ssj4_glow` |
+  | Vegeta, 4th form (after Super Vegeta) | `BCVGT/BCVGT003.NUX`, `.AMB` | `vegeta_extra_form`, `vegeta_extra_form_name`, `_aura`, `_glow`, `_look` |
+
+  The last digit is the form, the one before it the colour (`BCVGT013.NUX` = colour 2). Moves, effects, aura and
+  voice come from the character's usual files (`BCVGTM0.AMB`, `BSP_VGT.AMB`, `BAR_VGT.AMB`, ...) in the same mod.
+  The details are in `src/burstlimit_forms.cpp`.
 
 ---
 
 ## Known issues
 
-- **Rollback netcode is a beta (0.8.0 - 0.8.6)**: it has mostly been tested with two copies on one PC through
+- **Rollback netcode is a beta (0.8.0 - 0.8.7)**: it has mostly been tested with two copies on one PC through
   simulated ping, jitter and packet loss. At a very high ping (above ~200 ms) a transformation can still slow the
   fight down for a moment. If a match desyncs it ends with a notice; if rollback
   gives you trouble, pick **Netcode: Classic** in the Player Match Room Rules and please report it with both
@@ -870,7 +916,10 @@ mods/
 | `src/burstlimit_install.cpp` | First-start install from the `.iso` (XDVDFS read, US check, copy). |
 | `src/burstlimit_mods.cpp` | Mods menu, virtual archive with the mod files, PS3 -> Xbox 360 model conversion. |
 | `src/burstlimit_slots.cpp` | Extra characters from mods (`slot.toml`): the character select's R2 page and the fighter's own files. |
+| `src/burstlimit_modstage.cpp`, `_modstage_menu.cpp`, `_modmusic.cpp` | A stage from a mod (`stage.toml`), its art on the stage select and its music. |
 | `src/burstlimit_kicharge.cpp` | Ki charge (hold L3). |
+| `src/burstlimit_buttonmap.cpp` | Free button mapping: any action on any controller button in a fight. |
+| `src/burstlimit_buttonscreen.cpp` | Its screen: the controller picture with every button's action (main menu > Controller). |
 | `src/burstlimit_drama.cpp` | Drama sequences on / off (the fight's Drama Piece slots). |
 | `src/burstlimit_exit.cpp` | Exit Game (main menu entry, settings menu item). |
 | `src/burstlimit_branding.cpp` | "Online" instead of "Xbox LIVE" (text and title art). |

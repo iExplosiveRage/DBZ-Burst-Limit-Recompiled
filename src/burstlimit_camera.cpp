@@ -26,6 +26,8 @@
 #include <rex/runtime.h>
 #include <rex/ui/overlay/quick_menu.h>
 
+#include "burstlimit_dragon.h"
+
 // burstlimit_online.cpp: online stall counter, every game tick.
 void BurstLimitOnlineFrame(rex::memory::Memory* memory);
 void BurstLimitRb2Frame(rex::memory::Memory* memory);
@@ -532,6 +534,7 @@ void UpdateFreeCamera(rex::memory::Memory* memory) {
 // tasks (0x8221993C). Also where the freeze is applied.
 // burstlimit_training.cpp: the training mode, once per game tick (before the battle runs).
 void BurstLimitTrainingTick(rex::memory::Memory* memory);
+void BurstLimitCratesTick(rex::memory::Memory* memory);  // burstlimit_crates.cpp
 
 void BurstLimitCameraFrame(PPCRegister& r30) {
   (void)r30;
@@ -541,6 +544,7 @@ void BurstLimitCameraFrame(PPCRegister& r30) {
     return;
   }
   BurstLimitTrainingTick(memory);
+  BurstLimitCratesTick(memory);
   {
     // freeze_game_at_tick: game ticks of this battle since READY?.
     static uint32_t tick_battle = 0;
@@ -595,7 +599,7 @@ void BurstLimitCameraFrame(PPCRegister& r30) {
 // effects and billboards follow it.
 void BurstLimitCameraApply(PPCRegister& r30, PPCRegister& r31) {
   const FreeCamera& camera = g_free_camera;
-  if (!camera.active || r31.u32 != 0 || !r30.u32) {
+  if (r31.u32 != 0 || !r30.u32) {
     return;
   }
   auto* runtime = rex::Runtime::instance();
@@ -604,6 +608,23 @@ void BurstLimitCameraApply(PPCRegister& r30, PPCRegister& r31) {
     return;
   }
   uint8_t* render_camera = memory->TranslateVirtual<uint8_t*>(r30.u32);
+  if (!camera.active) {
+    float eye[3], target[3];
+    for (int i = 0; i < 3; ++i) {
+      eye[i] = rex::memory::load_and_swap<float>(render_camera + kCameraEye + i * 4);
+      target[i] = rex::memory::load_and_swap<float>(render_camera + kCameraTarget + i * 4);
+    }
+    const Vec3 before{eye[0], eye[1], eye[2]};
+    BurstLimitDragonCamera(memory, eye, target);
+    if (eye[0] != before.x || eye[1] != before.y || eye[2] != before.z) {
+      WriteVec3(render_camera + kCameraEye, Vec3{eye[0], eye[1], eye[2]});
+      WriteVec3(render_camera + kCameraTarget, Vec3{target[0], target[1], target[2]});
+      rex::memory::store_and_swap<uint32_t>(
+          render_camera + kCameraFlags,
+          rex::memory::load_and_swap<uint32_t>(render_camera + kCameraFlags) | 1u);
+    }
+    return;
+  }
   WriteVec3(render_camera + kCameraEye, camera.eye);
   WriteVec3(render_camera + kCameraTarget, camera.target);
   // The free camera's roll is done on the GPU; drop a cinematic's own.

@@ -17,6 +17,7 @@
 #include <rex/ui/overlay/overlay_text.h>
 #include <rex/ui/overlay/quick_menu.h>
 
+#include "burstlimit_buttonmap.h"
 #include "burstlimit_menuart.h"
 #include "burstlimit_texpack.h"
 
@@ -67,6 +68,10 @@ void BurstLimitModsSetup(const std::filesystem::path& exe_directory,
 std::unique_ptr<rex::ui::ImGuiDialog> BurstLimitCreateModsPanel(
     rex::ui::ImGuiDrawer* drawer, rex::ui::ImmediateDrawer* immediate_drawer,
     const std::filesystem::path& game_data_root,
+    std::function<void(std::function<void()>)> defer);
+// burstlimit_buttonscreen.cpp: "Controller", what each button does in a fight.
+std::unique_ptr<rex::ui::ImGuiDialog> BurstLimitCreateButtonScreen(
+    rex::ui::ImGuiDrawer* drawer, rex::ui::ImmediateDrawer* immediate_drawer,
     std::function<void(std::function<void()>)> defer);
 // burstlimit_launcher.cpp
 bool BurstLimitStartScreenEnabled();
@@ -165,6 +170,11 @@ class BurstlimitApp : public rex::ReXApp {
       });
     });
     training_panel_ = BurstLimitCreateTrainingPanel(
+        drawer, immediate_drawer(), [this](std::function<void()> function) {
+          app_context().CallInUIThreadDeferred(std::move(function));
+        });
+    // After the Training panels, to be drawn over them.
+    button_screen_ = BurstLimitCreateButtonScreen(
         drawer, immediate_drawer(), [this](std::function<void()> function) {
           app_context().CallInUIThreadDeferred(std::move(function));
         });
@@ -275,6 +285,7 @@ class BurstlimitApp : public rex::ReXApp {
     online_rules_.reset();
     ranked_overlay_.reset();
     mods_panel_.reset();
+    button_screen_.reset();
     training_panel_.reset();
     achievements_window_.reset();
     installer_.reset();
@@ -761,6 +772,8 @@ class BurstlimitApp : public rex::ReXApp {
         "Off = the fight stays on its stage. Online, the host's setting is used (in Player Match "
         "rooms: the Room Rules row)."));
     game.items.push_back(toggle("Vibration", "vibration", "Controller vibration."));
+    // What each controller button does in a fight (burstlimit_buttonmap.cpp).
+    BurstLimitButtonMapMenu(game);
     game.items.push_back(choice(
         "Button icons", "button_icons",
         {{"auto", "Auto"},
@@ -780,6 +793,10 @@ class BurstlimitApp : public rex::ReXApp {
         "Start screen", "start_screen",
         "The screen before the game starts: Play, mods, settings, updates and who's online "
         "right now. From the next start."));
+    game.items.push_back(toggle(
+        "Skip intro", "skip_intro",
+        "Starts at the main menu: no logos, opening movie or title, and your save is loaded "
+        "on the way. From the next start."));
     game.items.push_back(toggle(
         "Menu sounds", "menu_sounds",
         "The game's own sounds in this menu and the start screen."));
@@ -960,6 +977,7 @@ class BurstlimitApp : public rex::ReXApp {
   std::unique_ptr<rex::ui::ImGuiDialog> online_rules_;
   std::unique_ptr<rex::ui::ImGuiDialog> ranked_overlay_;
   std::unique_ptr<rex::ui::ImGuiDialog> mods_panel_;
+  std::unique_ptr<rex::ui::ImGuiDialog> button_screen_;
   std::unique_ptr<rex::ui::ImGuiDialog> training_panel_;
   std::unique_ptr<rex::ui::ImGuiDialog> achievements_window_;
   std::unique_ptr<rex::ui::ImGuiDialog> installer_;
